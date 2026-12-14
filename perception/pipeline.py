@@ -40,8 +40,28 @@ def load_settings(path,calibration_path=None):
     if settings['direction'].get('expected_frame') not in (None,'body','mic_array'):raise ValueError('invalid declared direction frame')
     for key in ('resolution_m','map_size_m','fusion_window_s','map_lease_s','obstacle_hold_s','body_reference_height_m'):
         if not math.isfinite(cfg[key]) or cfg[key]<=0:raise ValueError('invalid terrain parameter: '+key)
+    history_s = settings.get('elevation_history_s', 0.)
+    if type(history_s) not in (int, float) or not 0 <= history_s <= 10:
+        raise ValueError('elevation_history_s must be between 0 and 10 seconds')
+    planning_history = settings.get('historical_ground_planning', False)
+    if type(planning_history) is not bool or (planning_history and history_s <= 0):
+        raise ValueError('historical_ground_planning requires a positive elevation_history_s')
+    roi = SpatialROI(settings.get('spatial_roi'))
+    if settings.get('auto_sector_window') is True:
+        if not roi.enabled or roi.config['frame'] != 'body':
+            raise ValueError('auto_sector_window requires a body sector')
+        # Recenter once displacement reaches 22% of the width. Allow one
+        # additional cell for rounding the centre onto the fixed grid.
+        res = cfg['resolution_m']
+        offset = settings.get('window_forward_offset_m', 0.)
+        if not math.isfinite(offset) or not 0 <= offset <= roi.config['front_range_m']:
+            raise ValueError('invalid window_forward_offset_m')
+        angle = math.radians(roi.config['front_angle_deg']/2)
+        r = roi.config['front_range_m']
+        reach = max(roi.config['near_radius_m']+offset,
+                    math.hypot(r*math.cos(angle)-offset, r*math.sin(angle)))
+        cfg['map_size_m'] = res*math.ceil((reach+res)/(.28*res))
     if not 8<=round(cfg['map_size_m']/cfg['resolution_m'])<=256:raise ValueError('map size outside supported range')
-    SpatialROI(settings.get('spatial_roi'))
     return settings,calibration,cfg,calibration_path
 
 
@@ -139,6 +159,10 @@ def expired_snapshot(snapshot,wall,mono,settings):
              wall-snapshot['source_stamp']>settings['max_source_age_s'] or wall<snapshot['built_wall']-.001)
     if expired:
         reason='map_or_worker_expired' if snapshot['valid'] or age>settings['snapshot_lease_s'] else snapshot['reason']
+        if 'historical_elevation_points' in result:
+            result['historical_elevation_points'] = np.empty((0,3))
+        if 'traversability' in result:
+            result['traversability'] = np.full_like(result['occupancy'], -1)
         result.update(valid=False,reason=reason,occupancy=np.full_like(snapshot['occupancy'],-1),
                       elevation_points=np.empty((0,3)),obstacle_points=np.empty((0,3)))
     # Source stamp is deliberately never replaced by publication time.
@@ -148,6 +172,13 @@ def expired_snapshot(snapshot,wall,mono,settings):
 
 class MappingEngine:
     def __init__(self,settings,calibration,cfg,audit_only=False,roi_frame='body'):
+        cfg = copy.deepcopy(cfg)
+        self.fresh_ground_lease_s = cfg['map_lease_s']
+        if settings.get('historical_ground_planning', False):
+            history_s = settings.get('elevation_history_s', 0.)
+            if type(history_s) not in (int, float) or not 0 < history_s <= 10:
+                raise ValueError('historical planning requires a ground history of at most ten seconds')
+            cfg['map_lease_s'] = history_s
         self.settings,self.calibration,self.cfg=settings,calibration,cfg
         self.audit_only=audit_only;self.audit=Audit(settings['max_source_age_s'])
         self.calibration_issues=calibration_issues(calibration,cfg)
@@ -233,7 +264,12 @@ class MappingEngine:
             evidence=mono-max(0.,wall-stamp)
             if evidence<=getattr(self,'last_evidence',-math.inf):raise ValueError('nonincreasing_evidence_time')
             # Registered points stay in world frame; do not apply extrinsics twice.
-            self.map.integrate(points,pose.position,evidence,pose.rotation)
+            centre = pose.position.copy()
+            offset = self.settings.get('window_forward_offset_m', 0.) if self.settings.get('auto_sector_window') else 0.
+            if offset:
+                heading = pose.rotation[:2, 0]
+                centre[:2] += offset*heading/np.linalg.norm(heading)
+            self.map.integrate(points,pose.position,evidence,pose.rotation,window_centre=centre)
             self.last_evidence=evidence;self.cloud_stamp=stamp;self.last_cloud_receipt=(wall,mono)
             self.cloud_deadline=evidence+self.settings['max_source_age_s']
             self.accepted_clouds+=1;self.last_error=None;return True
@@ -271,6 +307,27 @@ class MappingEngine:
                 occupancy[~self.roi.coverage(centres,pose).reshape(occupancy.shape)]=-1
                 elevation=elevation[self.roi.coverage(elevation,pose)]
                 obstacles=obstacles[self.roi.coverage(obstacles,pose)]
+        history = np.empty((0,3))
+        history_s = self.settings.get('elevation_history_s', 0.)
+        if valid and history_s:
+            # Use actual ground observations already retained in the rolling grid.
+            # Include cells outside today's observation sector, but only within the window.
+            historical = (occupancy < 0) & np.isfinite(self.map.elevation)
+            historical &= (mono >= self.map.seen) & (mono-self.map.seen <= history_s)
+            hy,hx = np.nonzero(historical)
+            history = np.column_stack([origin[0]+(hx+.5)*self.map.res,
+                                       origin[1]+(hy+.5)*self.map.res,
+                                       self.map.elevation[hy,hx]])
+        cost = np.full_like(occupancy, -1)
+        if valid and support:
+            from scipy.ndimage import distance_transform_edt
+            observed = occupancy >= 0
+            free = occupancy == 0
+            clearance = distance_transform_edt(np.pad(free, 1))[1:-1, 1:-1]*self.map.res
+            blocked = clearance <= self.cfg['footprint_radius_m'] + self.map.res*math.sqrt(.5)
+            risk = np.maximum.reduce([terrain[field]/self.cfg[limit] for field, limit in
+                                      [('slope','max_pitch_deg'), ('roughness','max_roughness_m'), ('step','max_step_m')]])
+            cost[observed] = np.where(blocked[observed], 100, np.clip(99*risk[observed], 0, 99)).astype(np.int8)
         audit=self.audit.report(mono)
         audit.update(calibration_issues=list(self.calibration_issues),odometry_child_frames=sorted(self.child_frames),
                      direction_contract=self.settings['direction'],direction_source=self.last_direction,
@@ -278,10 +335,16 @@ class MappingEngine:
                      obstacle_evidence_hold_s=self.cfg['obstacle_hold_s'],ground_fusion_window_s=self.cfg['fusion_window_s'],
                      motion_commands_sent=0)
         audit['spatial_roi']=dict(self.roi_metrics)
+        audit['elevation_history_cells']=len(history)
+        audit['elevation_history_s']=history_s
+        audit['historical_ground_planning']=self.settings.get('historical_ground_planning', False)
+        audit['ground_planning_lease_s']=self.cfg['map_lease_s']
+        audit['historical_ground_known_cells']=int(np.sum((occupancy>=0) &
+            (mono-self.map.seen>self.fresh_ground_lease_s))) if valid else 0
         return dict(valid=valid,reason=reason,frame=self.settings['fixed_frame'],source_stamp=self.cloud_stamp,
                     built_wall=wall,built_mono=mono,valid_until_mono=min(self.cloud_deadline,self.pose_deadline),
-                    resolution=self.cfg['resolution_m'],origin=origin,occupancy=occupancy,elevation_points=elevation,
-                    obstacle_points=obstacles,body_pose=body,support_valid=support,audit=audit)
+                    resolution=self.cfg['resolution_m'],origin=origin,occupancy=occupancy,traversability=cost,elevation_points=elevation,
+                    historical_elevation_points=history,obstacle_points=obstacles,body_pose=body,support_valid=support,audit=audit)
 
 
 class ReceiveMeter:

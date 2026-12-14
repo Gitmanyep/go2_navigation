@@ -246,8 +246,8 @@ class TerrainMap:
         self.origin = new_origin
         self.revision+=1;self._analysis=None
 
-    def integrate(self, points, position, evidence_mono, rotation=None):
-        self.recenter(position)
+    def integrate(self, points, position, evidence_mono, rotation=None, window_centre=None):
+        self.recenter(position if window_centre is None else window_centre)
         self.revision+=1;self._analysis=None
         position=np.asarray(position,float)
         if position.shape==(2,):position=np.r_[position,self.cfg['body_reference_height_m']]

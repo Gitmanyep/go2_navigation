@@ -30,6 +30,7 @@ def main():
     p.add_argument('--output',type=Path,required=True)
     group=p.add_mutually_exclusive_group()
     group.add_argument('--audit-only',action='store_true');group.add_argument('--reference-preview',action='store_true')
+    group.add_argument('--plan',action='store_true')
     p.add_argument('--seconds',type=float)
     a=p.parse_args(rospy.myargv()[1:])
     if a.seconds is not None and (not math.isfinite(a.seconds) or a.seconds<=0):p.error('seconds must be positive and finite')
@@ -57,7 +58,19 @@ def main():
             pubs[key]=rospy.Publisher(prefix+'/'+key,Marker,queue_size=1)
         if engine.roi.enabled:pubs['sector']=rospy.Publisher(prefix+'/sector',Marker,queue_size=1)
     elif not a.audit_only:
-        for key,kind in [('map',OccupancyGrid),('elevation',PointCloud2),('obstacles',PointCloud2),('body_pose',PoseStamped)]:
+        for key,kind in [('map',OccupancyGrid),('traversability',OccupancyGrid),('elevation',PointCloud2),('obstacles',PointCloud2),('body_pose',PoseStamped)]:
+            pubs[key]=rospy.Publisher(prefix+'/'+key,kind,queue_size=1)
+    direction = keypad = None
+    if a.plan:
+        from perception.physical_plan import keypad_direction, plan, publish
+        from perception.ros_messages import terrain_overlay
+        from nav_msgs.msg import Path as NavPath
+        from geometry_msgs.msg import TwistStamped
+        from visualization_msgs.msg import Marker
+        from core import DirectionManager
+        from geometry import body_pose_from_lidar
+        manager = DirectionManager(cfg,calibration.get('mic_rotation_body'))
+        for key,kind in [('path',NavPath),('candidate_velocity',TwistStamped),('plan_label',Marker),('terrain_overlay',Marker)]:
             pubs[key]=rospy.Publisher(prefix+'/'+key,kind,queue_size=1)
     status_pub=rospy.Publisher(prefix+('/audit/status' if a.audit_only else '/status'),String,queue_size=1)
     lock=threading.Lock();poses=deque(maxlen=settings['pose_buffer_size']);latest={};dropped={};tf_edges={}
@@ -97,12 +110,26 @@ def main():
     if settings['topics'].get('imu'):subscribers.append(rospy.Subscriber(settings['topics']['imu'],Imu,lambda m:submit('imu',m),queue_size=10))
     finished=threading.Event();shared=dict(snapshot=None,worker_error=None)
     def process_one(kind,item):
+        nonlocal direction, keypad
         msg,wall,mono=item;stamp=0.;frame='';ok=False;reason=None
         try:
             if kind=='direction':
+                direction = keypad = None
                 if len(msg.data)>100000:raise ValueError('oversize_direction')
                 payload=json.loads(msg.data);stamp=float(payload.get('stamp_sec',0.));frame=payload.get('frame_id','')
                 ok=engine.direction_input(payload,wall,mono)
+                if a.plan and ok and frame=='body' and payload.get('source_id')=='operator':
+                    lease = min(settings['direction']['max_age_s'],cfg['direction_max_age_s'])
+                    keypad = (payload['vector'],stamp,stamp+lease,mono+lease-max(0.,wall-stamp))
+                elif a.plan and ok and engine.poses and not engine.calibration_issues:
+                    pose=min(engine.poses,key=lambda p:abs(p.stamp-stamp))
+                    if settings['odom_reference']=='lidar':
+                        pose=body_pose_from_lidar(pose,cfg)
+                    if manager.accept(payload,pose,wall,mono):
+                        direction=(np.array([math.cos(manager.heading),math.sin(manager.heading)]),
+                                   stamp,stamp+min(settings['direction']['max_age_s'],cfg['direction_max_age_s']))
+                if a.plan and direction is None:
+                    manager.invalidate('direction_unavailable')
             else:
                 stamp=msg.header.stamp.to_sec();frame=msg.header.frame_id
                 if kind=='odom':
@@ -131,6 +158,14 @@ def main():
                 for kind in ('imu','cloud','direction'):
                     if kind in batch:process_one(kind,batch[kind])
                 snap=engine.snapshot(rospy.Time.now().to_sec(),time.monotonic())
+                if a.plan:
+                    now, mono = rospy.Time.now().to_sec(), time.monotonic()
+                    selected = keypad_direction(snap,keypad,now,mono) if keypad else direction
+                    snap['plan']=plan(snap,selected,cfg,now)
+                    snap['direction_until']=selected[2] if selected else 0.
+                    snap['direction_until_mono']=keypad[3] if keypad else math.inf
+                    snap['preview_key_vector']=keypad[0] if keypad and selected else []
+                    snap['candidate_frame']=settings['body_frame']
                 with lock:shared.update(snapshot=snap,worker_error=None)
             except Exception as exc:
                 with lock:shared['worker_error']=type(exc).__name__+':'+str(exc)
@@ -153,13 +188,29 @@ def main():
                     map_source_age_s=wall-snap['source_stamp'] if snap['source_stamp'] else None,
                     support_valid=snap['support_valid'],queue_drops=drops,callback_rates=meter.report(),tf_edges=transforms,
                     imu_topic_configured=settings['topics'].get('imu'),**snap['audit'])
+                if a.plan:
+                    if not snap['valid']:
+                        result=dict(path=[],candidate=[0.,0.],reason='map_unavailable')
+                    elif snap['direction_until'] and (wall>=snap['direction_until'] or mono>=snap['direction_until_mono']):
+                        result=dict(path=[],candidate=[0.,0.],reason='direction_expired')
+                    else:
+                        result=snap['plan']
+                    if result is not snap['plan']:
+                        snap['preview_key_vector']=[]
+                    publish(rospy,pubs,snap,result)
+                    state.update(plan_reason=result['reason'],path_points=len(result['path']),candidate=result['candidate'],
+                                 preview_key_vector=snap['preview_key_vector'])
                 if a.reference_preview:
                     state.update(displayed_points=len(snap['obstacle_points']) if snap['valid'] else 0,
                                  displayed_cells=len(snap['elevation_points']) if snap['valid'] else 0,
                                  window_origin=snap['origin'].tolist(),window_m=engine.window_m,resolution_m=engine.resolution)
                 last_status=state;status_pub.publish(String(data=json.dumps(state,allow_nan=False)))
                 if not a.audit_only and (mono>=next_visual or snap['valid']!=last_visual_valid):
-                    for key,message in (preview_messages(snap) if a.reference_preview else messages(snap)).items():pubs[key].publish(message)
+                    visuals = preview_messages(snap) if a.reference_preview else messages(snap)
+                    if a.plan and pubs['terrain_overlay'].get_num_connections():
+                        visuals['terrain_overlay'] = terrain_overlay(snap, visuals['map'].header)
+                    for key, message in visuals.items():
+                        pubs[key].publish(message)
                     next_visual=mono+settings['publish_period_s'];last_visual_valid=snap['valid']
                 if mono>=next_report:
                     status_log.write(json.dumps(state,allow_nan=False)+'\n')

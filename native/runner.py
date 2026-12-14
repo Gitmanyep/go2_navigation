@@ -2,12 +2,16 @@
 import argparse,datetime,json,os,signal,subprocess,sys,time,xmlrpc.client
 from pathlib import Path
 ROOT=Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:sys.path.insert(0,str(ROOT))
 
 def main():
     parser=argparse.ArgumentParser()
     parser.add_argument('--seconds',type=float)
     parser.add_argument('--no-rviz',action='store_true')
-    parser.add_argument('--rolling',action='store_true',help='Native rolling terrain preview; no global mapping')
+    mode=parser.add_mutually_exclusive_group()
+    mode.add_argument('--rolling',action='store_true',help='Native rolling terrain preview; no global mapping')
+    mode.add_argument('--voxel',action='store_true',help='Native App voxel display; height coloring, not terrain cost')
+    parser.add_argument('--no-radar-on',action='store_true',help='Subscribe only, without the native sensor ON command')
     args=parser.parse_args()
     if args.seconds is not None and not 0<args.seconds<=3600:parser.error('invalid seconds')
     cfg=json.loads((ROOT/'config/native_lidar.json').read_text())
@@ -38,13 +42,16 @@ def main():
             while not alive():
                 if stop or master.poll() is not None or time.monotonic()>deadline:raise RuntimeError('ROS master failed')
                 time.sleep(.2)
-        bridge=spawn('bridge',[sys.executable,str(ROOT/'native/bridge.py'),'--output',str(run)])
+        bridge=spawn('bridge',[sys.executable,str(ROOT/'native/bridge.py'),'--output',str(run),
+            *(['--voxel'] if args.voxel else []),*(['--no-radar-on'] if args.no_radar_on else [])])
         rolling=spawn('rolling',[sys.executable,str(ROOT/'native/rolling_node.py'),'--output',str(run)]) if args.rolling else None
-        view='native_rolling.rviz' if args.rolling else 'native_lidar.rviz'
+        view='native_voxel.rviz' if args.voxel else 'native_rolling.rviz' if args.rolling else 'native_lidar.rviz'
         if not args.no_rviz:spawn('rviz',['rviz','-d',str(ROOT/'config'/view)])
         revision=subprocess.run(['git','rev-parse','HEAD'],cwd=ROOT,capture_output=True,text=True).stdout.strip()
         (run/'metadata.json').write_text(json.dumps(dict(source=str(ROOT),commit=revision,sdk=str(ROOT/'vendor/unitree_sdk2_python'),
-            settings=cfg,rolling_preview=args.rolling,commands=commands,motion_commands_sent=0),indent=2))
+            settings=cfg,rolling_preview=args.rolling,voxel_preview=args.voxel,
+            radar_on_requested=cfg['radar_on'] and not args.no_radar_on,
+            commands=commands,motion_commands_sent=0),indent=2))
         print('SOURCE',ROOT,'LOG',run,flush=True)
         start=time.monotonic()
         while not stop and (args.seconds is None or time.monotonic()-start<args.seconds):
@@ -62,6 +69,9 @@ def main():
             except subprocess.TimeoutExpired:
                 os.killpg(child.pid,signal.SIGKILL);child.wait()
         for f in streams:f.close()
+        if args.voxel:
+            from native.voxel_audit import summarize
+            (run/'voxel_report.json').write_text(json.dumps(summarize(run),indent=2))
         (run/'exit.json').write_text(json.dumps(dict(exit_code=code,time=datetime.datetime.now().isoformat())))
     return code
 if __name__=='__main__':raise SystemExit(main())

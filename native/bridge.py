@@ -12,6 +12,8 @@ from native.pointcloud import compact_registered_cloud
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--output',type=Path,required=True)
+    parser.add_argument('--voxel',action='store_true',help='Read the native App voxel map as a separate display layer')
+    parser.add_argument('--no-radar-on',action='store_true',help='Subscribe only; do not send the sensor ON command')
     args=parser.parse_args()
     cfg=json.loads((ROOT/'config/native_lidar.json').read_text())
     sys.path.insert(0,str(ROOT/'vendor/unitree_sdk2_python'))
@@ -34,6 +36,7 @@ def main():
     from cyclonedds.sub import DataReader
     from cyclonedds.topic import Topic
     from cyclonedds.qos import Qos,Policy
+    from cyclonedds.core import Listener
     rospy.init_node('go2_native_lidar_view')
     ChannelFactoryInitialize(0,cfg['interface'])
     participant=next(v for v in vars(ChannelFactory()).values() if isinstance(v,DomainParticipant))
@@ -54,7 +57,27 @@ def main():
         ('lidar_state','rt/utlidar/lidar_state',LidarState_,String),
         ('lidar_log','rt/utlidar/server_log',String_,String),
         ('slam_log','rt/uslam/server_log',String_,String)]
-    readers={k:DataReader(participant,Topic(participant,t,d),qos) for k,t,d,_ in schema}
+    if args.voxel:
+        from native.voxel_message import VoxelMapCompressed_
+        from native.voxel import decode_message, VoxelFreshness
+        from native.voxel_ros import cloud_message, voxel_marker
+        schema += [('voxel_cloud','rt/utlidar/voxel_map',PointCloud2_,PointCloud2),
+                   ('voxel_decoded','rt/utlidar/voxel_map_compressed',VoxelMapCompressed_,PointCloud2)]
+        voxel_pub=rospy.Publisher('/go2/native/voxel_cubes',Marker,queue_size=1)
+        voxel_clock=VoxelFreshness()
+        voxel_header=None
+        voxel_resolution=.1
+        voxel_was_visible=False
+    dds_matches={}
+    def voxel_listener(key):
+        def matched(reader,event):
+            dds_matches[key]=dict(current=event.current_count,total=event.total_count)
+        def incompatible(reader,event):
+            dds_matches[key+'_incompatible']=dict(total=event.total_count,policy=event.last_policy_id)
+        return Listener(on_subscription_matched=matched,on_requested_incompatible_qos=incompatible)
+    readers={k:DataReader(participant,Topic(participant,t,d),qos,
+                listener=voxel_listener(k) if k in ('voxel_cloud','voxel_decoded') else None)
+             for k,t,d,_ in schema}
     pubs={k:rospy.Publisher('/go2/native/'+k,r,queue_size=1) for k,_,_,r in schema}
     raw_deskewed=rospy.Publisher('/go2/native/cloud_deskewed_unfiltered',PointCloud2,queue_size=1)
     status=rospy.Publisher('/go2/native/status',String,queue_size=1,latch=True)
@@ -86,7 +109,33 @@ def main():
                 for field in ('input_points','input_bytes','removed_zero_points','removed_nonfinite_points','output_points','output_bytes'):
                     cleanup_totals[field]+=cleanup[field]
                 details[k]=dict(points=out.width*out.height,frame=m.header.frame_id,cleanup=cleanup)
-            else:details[k]=dict(points=m.width*m.height,frame=m.header.frame_id)
+            else:details[k]=dict(points=m.width*m.height,frame=m.header.frame_id,
+                                fields=[f.name for f in m.fields])
+            return out
+        if args.voxel and isinstance(m,VoxelMapCompressed_):
+            nonlocal voxel_header,voxel_resolution,voxel_was_visible
+            started=time.monotonic()
+            wire=dict(stamp=m.stamp,frame_id=m.frame_id,resolution=m.resolution,
+                      origin=list(m.origin),width=list(m.width),src_size=m.src_size)
+            details['voxel_wire']=dict(wire,compressed_bytes=len(m.data))
+            if len(m.data)<=2**21 and not (args.output/'voxel_first_frame.json').exists():
+                (args.output/'voxel_first_frame.bin').write_bytes(bytes(m.data))
+                (args.output/'voxel_first_frame.json').write_text(json.dumps(wire,indent=2))
+            points,info=decode_message(m)
+            voxel_clock.observe(m.stamp,m.frame_id,started)
+            voxel_header=Header(stamp=rospy.Time.from_sec(m.stamp),frame_id=m.frame_id)
+            voxel_resolution=m.resolution
+            # Bound Python ROS Marker allocation separately from the decoder.
+            stride=max(1,(len(points)+99999)//100000)
+            displayed=points[::stride]
+            voxel_pub.publish(voxel_marker(displayed,voxel_header,m.resolution))
+            voxel_was_visible=True
+            out=cloud_message(points,voxel_header)
+            info.update(receive_monotonic_s=started,displayed_voxels=len(displayed),
+                        processing_ms=round((time.monotonic()-started)*1000,3),
+                        timestamp_alignment_verified=False,initial_transport_latency_verified=False)
+            details[k]=info
+            voxel_samples.write(json.dumps(info)+'\n')
             return out
         if isinstance(m,PoseStamped_):
             out=PoseStamped(header=header(m.header));pose(out.pose,m.pose)
@@ -114,10 +163,11 @@ def main():
             return String(data=json.dumps(details[k]))
         details[k]=m.data[:2500]
         return String(data=m.data[:10000])
-    if cfg['radar_on']:
+    if cfg['radar_on'] and not args.no_radar_on:
         switch=ChannelPublisher('rt/utlidar/switch',String_);switch.Init()
         time.sleep(.5);switch.Write(String_('ON'))
     args.output.mkdir(parents=True,exist_ok=True)
+    voxel_samples=(args.output/'voxel_samples.jsonl').open('a',buffering=1) if args.voxel else None
     next_report=time.monotonic()
     with (args.output/'status.jsonl').open('a',buffering=1) as log:
         while not rospy.is_shutdown():
@@ -130,11 +180,21 @@ def main():
                         pubs[k].publish(convert(k,m));counts[k]+=1;received[k]=now
                     except (AttributeError,TypeError,ValueError,OverflowError) as exc:
                         errors[k]+=1;details[k+'_error']=str(exc)
+                        if k=='voxel_decoded':voxel_clock.invalidate(str(exc))
+            if args.voxel and voxel_was_visible and not voxel_clock.valid(time.monotonic()):
+                voxel_pub.publish(voxel_marker([],voxel_header,voxel_resolution,valid=False))
+                pubs['voxel_decoded'].publish(cloud_message([],voxel_header))
+                voxel_was_visible=False
             if now>=next_report:
                 ages={k:round(now-v,3) for k,v in received.items()}
                 report=dict(source=str(ROOT),sdk=str(ROOT/'vendor/unitree_sdk2_python'),
                     counts=dict(counts),receive_age_s=ages,details=details,errors=dict(errors),
                     cloud_deskewed_cleanup_totals=dict(cleanup_totals),motion_commands_sent=0)
+                if args.voxel:
+                    report['voxel_display']=dict(valid=voxel_clock.valid(now),
+                        reason=voxel_clock.error or ('receiving' if voxel_clock.valid(now) else 'voxel_timeout'),
+                        dds_matches=dict(dds_matches),
+                        timestamp_alignment_verified=False,traversability_suitable_for_control=False)
                 status.publish(String(data=json.dumps(report)))
                 log.write(json.dumps(report)+'\n')
                 marker=Marker()
@@ -148,6 +208,8 @@ def main():
                 marker.text=('Native cloud: waiting for data' if 'cloud' not in ages else
                     'Native cloud: %s pts | received %.1fs ago'%(details['cloud']['points'],ages['cloud']))
                 marker.text+='\nNative odometry: '+('receiving' if ages.get('odom',999)<1 else 'waiting')
+                if args.voxel:
+                    marker.text+='\nApp voxels (height only): '+report['voxel_display']['reason']
                 marker_pub.publish(marker)
                 for k,age in ages.items():
                     if age>1 and (k.endswith('cloud') or k=='cloud_deskewed'):

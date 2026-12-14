@@ -190,3 +190,30 @@ python3 scripts/deploy.py --host unitree@当前IP \
 以后修改在笔记本仓库做 `git diff`、`./bin/go2-nav test`、`git add`、`git commit`。更新机载前先记录当前提交、检查 `git status`；使用 bundle 的 `git fetch` 和 `git merge --ff-only`，禁止直接覆盖目录。若更新改变依赖，先使用独立新环境验证。回到历史版本使用 `git switch --detach 提交号`，先停止该仓库的运行程序，且只在工作区干净时切换；不使用 `reset --hard`。
 
 依赖参考及未完成项目见 [DEPENDENCIES.md](docs/DEPENDENCIES.md)，本次范围见 [CHANGELOG.md](CHANGELOG.md)。
+
+### 三层滚动局部地图（只读）
+
+正式建图使用实测标定文件。以下命令从仓库根目录启动，另开一个终端运行 RViz。
+
+```sh
+bin/go2-nav mapping --config config/perception_sector.json --calibration local/calibration.json
+rviz -d config/perception.rviz
+```
+
+高程、保留的三维障碍点和通行代价共用一次地图快照与点云源时间。通行代价话题为 `/go2/perception/traversability`，-1 表示未知，100 表示按当前足迹或地形阈值阻挡，0–99 表示由坡度、台阶和粗糙度估算的相对代价。RViz 合成视图中，0–99 从绿经黄渐变到橙，纯红只表示阻挡（100）。灰色表示有高程但通行状态未知，灰蓝色表示历史高程。足迹膨胀考虑扇区边缘的未知区域。该代价用于观察，头架净空和方向相关风险仍需单独验证。
+
+在 `config/perception_sector.json` 调整 `spatial_roi.front_range_m` 后重启建图。默认前方 130°、3 米，侧后方 1.5 米。若改为 6 米，前 3 米沿用细体素，3–6 米使用粗体素。体素控制点云采样密度，高程与代价栅格共用固定分辨率。`auto_sector_window` 会根据范围、朝向和前移量计算足够大的方形窗口。扩大范围后需要在机载复测耗时与数据年龄。
+
+### 实物方向规划与 RViz 静态验收
+
+启动 Livox 和 Point-LIO 后，在机载仓库根目录分别打开三个终端，使用同一 ROS master。在每个终端先执行 `source /opt/ros/noetic/setup.bash`。以第一条命令启动带规划的建图节点，如果已经运行普通 mapping，请先停止该节点以避免同名节点冲突。
+
+```bash
+bin/go2-nav mapping --config config/perception_sector.json --calibration local/calibration.json --plan
+/usr/bin/python3 scripts/physical_keypad.py
+rviz -d config/perception.rviz
+```
+
+键盘窗口按 8/2/4/6 选择前后左右，7/9/1/3 选择斜向，5 清除。选中方向后以 10 Hz 发布至 `/go2/navigation/direction`，失焦清除；要一边看 RViz 一边输入，请并排摆放并让键盘窗口保持焦点。RViz 的 Physical local plan 显示路径，文字标记显示候选前进和转向速度。路径为 `/go2/perception/path`，机身坐标的候选速度为 `/go2/perception/candidate_velocity`。规划使用同一快照的高程、保留三维障碍和通行代价；局部 A* 默认向所选方向寻找 2 米目标，观测范围不足时缩短距离。当前将悬空障碍保守投影到平面，候选速度仅供静态观察。数据过期或无可通行路径时清空路径并输出零候选。机身标定和机载实时验收仍需实测。
+
+启用 `elevation_history_s` 后，曾测到的地面高程在滚动窗口里最多保留 10 秒，RViz 用灰蓝色显示历史地面。启用 `historical_ground_planning` 时，十秒以内的实测地面参与坡度、台阶、粗糙度与足迹通行代价计算，按绿黄橙红显示。超过十秒或存在已过期的障碍证据时恢复未知，障碍证据保留时长不随地面延长。未启用该选项时，历史高程仅显示为灰蓝色。定位重置或点云过期时清除预览，丢出滚动窗口的地面也不会恢复。

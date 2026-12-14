@@ -14,6 +14,7 @@ Visualization Manager:
       Cell Size: 1
       Plane Cell Count: 30
     - Class: rviz/PointCloud2
+      Alpha: 0.25
       Name: Raw registered input
       Enabled: true
       Topic: /cloud_registered
@@ -24,14 +25,14 @@ Visualization Manager:
       Color Transformer: AxisColor
       Axis: Z
     - Class: rviz/Map
-      Name: Terrain occupancy and unknown
-      Enabled: true
-      Topic: /go2/perception/map
+      Name: Traversability cost and unknown
+      Enabled: false
+      Topic: /go2/perception/traversability
       Alpha: 0.65
       Color Scheme: map
     - Class: rviz/PointCloud2
       Name: Observed elevation
-      Enabled: true
+      Enabled: false
       Topic: /go2/perception/elevation
       Queue Size: 1
       Style: Points
@@ -49,6 +50,22 @@ Visualization Manager:
       Decay Time: 0
       Color Transformer: FlatColor
       Color: 255; 70; 70
+    - Class: rviz/Marker
+      Name: Terrain height and cost
+      Enabled: true
+      Marker Topic: /go2/perception/terrain_overlay
+    - Class: rviz/Path
+      Name: Physical local plan
+      Line Style: Billboards
+      Line Width: 0.05
+      Offset: {X: 0, Y: 0, Z: 0.04}
+      Enabled: true
+      Topic: /go2/perception/path
+      Color: 0; 240; 255
+    - Class: rviz/Marker
+      Name: Candidate speed and turn rate
+      Enabled: true
+      Marker Topic: /go2/perception/plan_label
     - Class: rviz/Pose
       Name: Calibrated body pose
       Enabled: true
@@ -56,10 +73,11 @@ Visualization Manager:
       Shape: Axes
   Views:
     Current:
-      Class: rviz/Orbit
-      Distance: 12
+      Class: rviz/ThirdPersonFollower
+      Target Frame: body
+      Distance: 4
       Pitch: 0.8
-      Yaw: 0.8
+      Yaw: 3.14159
 Window Geometry:
   Width: 1280
   Height: 800

@@ -46,6 +46,13 @@ class SpatialROITests(unittest.TestCase):
         self.assertFalse(report['cropped_regions_are_free'])
         self.assertFalse(report['body_alignment_verified'])
 
+    def test_extended_front_uses_coarse_voxels_and_keeps_rear_limit(self):
+        roi=SpatialROI(dict(config(), front_range_m=6., fine_range_m=3.))
+        points=np.array([[4.,0.,0.],[4.01,0.,0.],[5.99,0.,0.],[6.01,0.,0.],[-2.,0.,0.]])
+        selected,report=roi.select(points,pose())
+        np.testing.assert_array_equal(selected,points[[0,2]])
+        self.assertEqual(report['fine_points'],0)
+
     def test_world_heading_and_origin_follow_translation_and_rotation(self):
         local=np.r_[polar([0.,60.,80.,180.]),polar([180.],1.)]
         p=pose(math.pi/2,position=(5.,-2.,.4))

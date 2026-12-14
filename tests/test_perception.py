@@ -79,6 +79,60 @@ class PerceptionTests(unittest.TestCase):
         self.pose(100.1,mono=.1);self.cloud(100.08,mono=.08)
         self.assertIsNone(self.engine.reset_required)
 
+    def test_ground_history_rolls_in_world_frame_without_authorizing_path(self):
+        self.settings['elevation_history_s']=10.
+        first=self.mapped()
+        grid=self.engine.map
+        original=first['elevation_points'].copy()
+        self.assertGreater(len(original),0)
+        grid.recenter([3.,0.])
+        # Current sensors remain fresh, but the original ground samples do not.
+        self.engine.cloud_deadline=self.engine.pose_deadline=9.
+        remembered=self.engine.snapshot(100.3,8.)
+        self.assertTrue(remembered['valid'])
+        previous={tuple(np.round(p,6)) for p in original}
+        historical={tuple(np.round(p,6)) for p in remembered['historical_elevation_points']}
+        self.assertTrue(historical)
+        self.assertTrue(historical <= previous)
+        self.assertTrue(np.all(remembered['traversability']==-1))
+        self.assertEqual(len(remembered['elevation_points']),0)
+        stale=expired_snapshot(remembered,100.31,9.,self.settings)
+        self.assertEqual(len(stale['historical_elevation_points']),0)
+        self.engine.cloud_deadline=self.engine.pose_deadline=12.
+        self.assertEqual(len(self.engine.snapshot(100.32,11.)['historical_elevation_points']),0)
+
+    def test_historical_ground_planning_requires_observed_safe_connected_ground(self):
+        from perception.physical_plan import plan
+        self.settings.update(elevation_history_s=10.,historical_ground_planning=True)
+        self.engine=MappingEngine(self.settings,self.cal,self.cfg)
+        self.mapped()
+        self.engine.pose_deadline=self.engine.cloud_deadline=10.
+        retained=self.engine.snapshot(100.3,8.)
+        self.assertTrue(retained['valid'])
+        cost=retained['traversability']
+        self.assertGreater(np.sum(cost==0),0)
+        self.assertGreater(retained['audit']['historical_ground_known_cells'],0)
+        self.assertTrue(np.all(cost[retained['occupancy']<0]==-1))
+        direction=(np.array([1.,0.]),100.,100.8)
+        cfg=dict(self.cfg,goal_distance_m=.6,planner_budget_s=.5)
+        route=plan(retained,direction,cfg,100.3)
+        self.assertEqual(route['reason'],'path_preview')
+        self.assertGreater(len(route['path']),1)
+        # An old obstacle must not silently clear just because ground is retained.
+        m=self.engine.map
+        x,y=m.cell([0.,0.])
+        m.overhead_seen[y,x]=.3
+        m._analysis=None
+        blocked=self.engine.snapshot(100.31,8.1)
+        self.assertEqual(blocked['traversability'][y,x],-1)
+        # Map freshness and evidence lifetime are independent.
+        stale=expired_snapshot(retained,101.,8.1,self.settings)
+        self.assertFalse(stale['valid'])
+        self.assertTrue(np.all(stale['traversability']==-1))
+        self.engine.pose_deadline=self.engine.cloud_deadline=12.
+        expired=self.engine.snapshot(100.32,10.4)
+        self.assertTrue(np.all(expired['traversability']==-1))
+
     def test_actual_ros_clock_rollback_invalidates_map(self):
         self.mapped();s=self.engine.snapshot(99.,.4)
         self.assertFalse(s['valid']);self.assertIn('rollback',s['reason']);self.assertIsNone(self.engine.map)
@@ -163,8 +217,14 @@ class PerceptionTests(unittest.TestCase):
             outputs=messages(s)
             self.assertEqual(outputs['map'].header.stamp,100.3)
             self.assertIn(-1,outputs['map'].data)
+            costs=s['traversability']
+            self.assertTrue(np.all(costs[s['occupancy']<0]==-1))
+            self.assertIn(0,costs)
+            self.assertIn(100,costs)
+            self.assertEqual(outputs['traversability'].header.stamp,100.3)
             self.assertEqual(outputs['elevation']['header'].stamp,100.3)
             expired=messages(expired_snapshot(s,101.,1.,self.settings))
+            self.assertEqual(set(expired['traversability'].data),{-1})
             self.assertEqual(expired['obstacles']['points'],[])
             self.assertNotIn('body_pose',expired)
 
@@ -222,7 +282,7 @@ class PerceptionTests(unittest.TestCase):
             report=json.loads((folder/'output/report.json').read_text())
             self.assertEqual(report['last_status']['motion_commands_sent'],0)
             self.assertGreater(len(published['/go2/perception/map']),0)
-            self.assertEqual(set(published),{'/go2/perception/map','/go2/perception/elevation','/go2/perception/obstacles','/go2/perception/body_pose','/go2/perception/status'})
+            self.assertEqual(set(published),{'/go2/perception/map','/go2/perception/traversability','/go2/perception/elevation','/go2/perception/obstacles','/go2/perception/body_pose','/go2/perception/status'})
             self.assertEqual(published['/go2/perception/map'][0].header.stamp,100.)
             self.assertFalse(report['worker_still_running'])
             self.assertFalse(report['last_status']['map_data_valid'])
