@@ -1,1 +1,1 @@
-"""Read-only real-data audit and local mapping; no actuation backend."""
+"""Frame alignment, spatial selection and ROS messages for native lidar."""

@@ -6,14 +6,11 @@ The bootstrap plane is a scene estimate, never a body extrinsic calibration.
 """
 from collections import deque
 import math
-from pathlib import Path
-import sys
 import numpy as np
 from scipy.ndimage import distance_transform_edt
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / 'simulation'))
-from core import Pose, TerrainMap, config
-from perception.pipeline import interpolate_pose
+
+from navigation.core import Pose, TerrainMap, config
+from perception.pose import interpolate_pose
 from perception.spatial_roi import SpatialROI
 
 

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Bird direction -> expiring candidate goal. Never publishes motion commands."""
-import argparse,collections,json,math,sys,time
+import argparse,json,math,sys,time
 import numpy as np
 
 class DirectionAdapter:
@@ -66,60 +66,14 @@ class DirectionAdapter:
             return dict(status='waiting',reason=str(e),candidate_position_m=None,
                         expires_at_sec=0,route_status='not_planned',executable=False)
 
-def ros_main(adapter):
-    import rospy
-    from nav_msgs.msg import Odometry
-    from std_msgs.msg import String
-    poses=collections.deque(maxlen=300)
-    rospy.init_node('go2_direction_preview')
-    output=rospy.Publisher('/go2/navigation/goal_preview',String,queue_size=1,latch=False)
-    def odom(msg):
-        p=msg.pose.pose.position;q=msg.pose.pose.orientation
-        poses.append(dict(stamp_sec=msg.header.stamp.to_sec(),frame_id=msg.header.frame_id,
-                          position=[p.x,p.y,p.z],orientation_xyzw=[q.x,q.y,q.z,q.w]))
-    last=[None,0.]
-    def publish(result):
-        text=json.dumps(result,ensure_ascii=False,allow_nan=False)
-        output.publish(String(data=text));print(text,flush=True)
-    def direction(msg):
-        try:
-            message=json.loads(msg.data,parse_constant=lambda s:float(s))
-            if not isinstance(message,dict):raise ValueError('message must be an object')
-            stamp=float(message['stamp_sec']);history=list(poses)
-            if not math.isfinite(stamp) or not history:raise ValueError('valid timestamp and odometry required')
-            pose=min(history,key=lambda p:abs(p['stamp_sec']-stamp))
-            result=adapter.convert(message,pose,now=rospy.Time.now().to_sec())
-        except (ValueError,KeyError,TypeError,OverflowError) as e:
-            result=dict(status='waiting',reason=str(e),candidate_position_m=None,expires_at_sec=0,executable=False)
-        last[0]=result
-        # Bound validity by elapsed time even if the wall/ROS clock goes backwards.
-        last[1]=time.monotonic()+max(0.,min(adapter.max_age,result.get('expires_at_sec',0)-rospy.Time.now().to_sec()))
-        publish(result)
-    def expire(_):
-        current=last[0]
-        if current and current.get('status')=='candidate_only' and (time.monotonic()>=last[1] or rospy.Time.now().to_sec()>current['expires_at_sec']):
-            result=dict(status='waiting',reason='direction expired',candidate_position_m=None,expires_at_sec=0,executable=False)
-            last[0]=result;publish(result)
-    rospy.Subscriber('/aft_mapped_to_init',Odometry,odom,queue_size=30)
-    rospy.Subscriber('/go2/navigation/direction',String,direction,queue_size=1)
-    rospy.Timer(rospy.Duration(.05),expire)
-    print('Preview interface: /go2/navigation/direction -> /go2/navigation/goal_preview; no motion output',flush=True)
-    rospy.spin()
-
 def main():
     p=argparse.ArgumentParser(description=__doc__)
-    mode=p.add_mutually_exclusive_group(required=True);mode.add_argument('--demo',action='store_true');mode.add_argument('--stdin',action='store_true');mode.add_argument('--ros',action='store_true')
+    p.add_argument('--stdin', action='store_true', required=True)
     p.add_argument('--mic-rotation-file');p.add_argument('--step-m',type=float,default=.5)
     args=p.parse_args();r=None
     if args.mic_rotation_file:
         with open(args.mic_rotation_file) as f:r=json.load(f)
     adapter=DirectionAdapter(r,step_m=args.step_m)
-    if args.ros:return ros_main(adapter)
-    if args.demo:
-        now=time.time();message={'seq':1,'stamp_sec':now,'frame_id':'body','kind':'direction','vector':[1.,-1.,.2],'confidence':.9,'valid':True}
-        pose={'stamp_sec':now,'frame_id':'camera_init','position':[0.,0.,0.],'orientation_xyzw':[0.,0.,0.,1.]}
-        print(json.dumps({'demo_only':True,'input':message,'result':adapter.convert(message,pose,now)},ensure_ascii=False,indent=2))
-        return
     for line in sys.stdin:
         try:
             request=json.loads(line);result=adapter.convert(request['message'],request['pose'])

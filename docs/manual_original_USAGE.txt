@@ -57,10 +57,7 @@ ROS 节点还使用单调时钟限制候选有效期，系统时钟回拨不能�
 候选结果固定标记 executable=false、route_status=not_planned；需要接规划器和路径跟踪后才能导航。
 不会把鸟的空间高度直接当作机器人应该到达的高度。
 
-ROS 节点启动（当前已启动一个预览实例，不要重复启动）：
-  source /opt/ros/noetic/setup.bash
-  /usr/bin/python3 /home/unitree/go2_control_tools_20261121/direction_adapter.py --ros
-如果有已标定的 3x3 旋转矩阵 JSON 文件，加 --mic-rotation-file 文件路径。
+依赖 Point-LIO 的 ROS 方向转换入口已迁至同级 another livox 工程。
 
 不需要 ROS 的程序接口：
   from direction_adapter import DirectionAdapter
@@ -68,7 +65,6 @@ ROS 节点启动（当前已启动一个预览实例，不要重复启动）：
 pose_at_message 的字段为 stamp_sec、frame_id、position=[x,y,z]、orientation_xyzw=[x,y,z,w]。
 连续调用时复用同一个 DirectionAdapter 实例，以检查序号。
 还可运行 direction_adapter.py --stdin，每行输入 {"message":消息,"pose":位姿}，每行输出转换结果。
-演示：python3 direction_adapter.py --demo；使用合成位姿，绝不驱动机器人。
 
 成熟方案及本项目状态：
 Noetic + Point-LIO 可评估 CMU Ground-based Autonomy / Autonomous Exploration Development Environment：

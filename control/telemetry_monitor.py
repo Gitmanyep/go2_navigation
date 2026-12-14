@@ -1,15 +1,12 @@
 #!/usr/bin/env python3
 """Read-only speed monitor; live mode only subscribes to rt/sportmodestate."""
 import argparse
-import datetime
 import hashlib
 import json
 import math
 import signal
 import threading
-import time
 from pathlib import Path
-from types import SimpleNamespace
 from telemetry import TelemetryRecorder
 
 
@@ -22,22 +19,9 @@ def connect(callback,iface):
     return subscriber
 
 
-def demo(recorder,finished):
-    start=time.monotonic();x=yaw=0.;previous=start
-    while not finished.is_set():
-        now=time.monotonic();dt=now-previous;previous=now;t=now-start
-        speed=.4*(1.-math.cos(t*1.5));rate=.3*math.sin(t)
-        x+=speed*dt;yaw+=rate*dt
-        recorder.observe(SimpleNamespace(velocity=[speed,0.,0.],position=[x,0.,0.],
-                         yaw_speed=rate,imu_state=SimpleNamespace(rpy=[0.,0.,yaw])))
-        finished.wait(.05)
-
-
 def main():
     p=argparse.ArgumentParser(description=__doc__)
-    group=p.add_mutually_exclusive_group(required=True)
-    group.add_argument('--live',action='store_true')
-    group.add_argument('--demo',action='store_true')
+    p.add_argument('--live',action='store_true',required=True)
     p.add_argument('--iface',default='eth0')
     p.add_argument('--output',type=Path,required=True)
     p.add_argument('--headless',action='store_true')
@@ -45,18 +29,16 @@ def main():
     a=p.parse_args()
     if a.seconds is not None and (not math.isfinite(a.seconds) or a.seconds<=0):p.error('seconds must be positive and finite')
     if a.headless and a.seconds is None:p.error('headless mode requires --seconds')
-    recorder=TelemetryRecorder(a.output,source='robot_internal_estimate' if a.live else 'synthetic')
-    meta=dict(mode='live_readonly' if a.live else 'demo_synthetic',iface=a.iface,
-              robot_motion_backend_enabled=False,control_apis_used=[],topic='rt/sportmodestate' if a.live else None,
-              sample_period_s=.05,reception_timeout_s=.3,source='robot_internal_estimate' if a.live else 'synthetic',
+    recorder=TelemetryRecorder(a.output,source='robot_internal_estimate')
+    meta=dict(mode='live_readonly',iface=a.iface,
+              robot_motion_backend_enabled=False,control_apis_used=[],topic='rt/sportmodestate',
+              sample_period_s=.05,reception_timeout_s=.3,source='robot_internal_estimate',
               source_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest())
     (a.output/'metadata.json').write_text(json.dumps(meta,ensure_ascii=False,indent=2)+'\n')
-    finished=threading.Event();subscriber=None;thread=None
+    finished=threading.Event()
     print('READONLY_MONITOR',meta['mode'],'OUTPUT',a.output,flush=True)
     try:
-        if a.live:subscriber=connect(recorder.observe,a.iface)
-        else:
-            thread=threading.Thread(target=demo,args=(recorder,finished),daemon=True);thread.start()
+        subscriber=connect(recorder.observe,a.iface)  # Keep the subscription alive.
         if a.headless:
             signal.signal(signal.SIGTERM,lambda *_:finished.set())
             signal.signal(signal.SIGINT,lambda *_:finished.set())
@@ -66,13 +48,13 @@ def main():
             import tkinter as tk
             from tkinter import ttk
             import tkinter.font as tkfont
-            root=tk.Tk();root.title('Go2 只读速度监测'+(' — 演示数据' if a.demo else ' — 实机反馈'))
+            root=tk.Tk();root.title('Go2 只读速度监测 — 实机反馈')
             root.geometry('940x720')
             family='fangsong ti' if 'fangsong ti' in set(tkfont.families(root)) else 'Sans'
             tkfont.nametofont('TkDefaultFont').configure(family=family,size=12)
             panel=ttk.Frame(root,padding=12);panel.pack(fill='both',expand=True)
-            ttk.Label(panel,text='演示数据，未连接机器狗' if a.demo else '只读订阅：不接管、不站起、不发送速度',font=(family,16)).pack(pady=5)
-            ttk.Label(panel,text='以下为合成演示数据，不代表机器狗实测结果。' if a.demo else '数值来自机内估计；位移可能漂移。坐标系未标定时，不把 vx 直接当机身前向速度。',wraplength=900).pack(pady=4)
+            ttk.Label(panel,text='只读订阅：不接管、不站起、不发送速度',font=(family,16)).pack(pady=5)
+            ttk.Label(panel,text='数值来自机内估计；位移可能漂移。坐标系未标定时，不把 vx 直接当机身前向速度。',wraplength=900).pack(pady=4)
             status=tk.StringVar();values=tk.StringVar();stats=tk.StringVar();notice=tk.StringVar()
             ttk.Label(panel,textvariable=status,font=(family,14)).pack(pady=4)
             ttk.Label(panel,textvariable=values,font=(family,14),wraplength=900).pack(pady=4)
@@ -91,9 +73,9 @@ def main():
             def fmt(value,unit=''):return '不可用' if value is None else '%.3f%s'%(value,unit)
             def refresh():
                 state=recorder.snapshot();sample=state['latest'];fresh=state['fresh']
-                status.set(('演示数据 | ' if a.demo else '')+('反馈接收正常，年龄 %.2fs'%state['receive_age_s'] if fresh else '未收到反馈／数据过期，当前速度不可用'))
+                status.set('反馈接收正常，年龄 %.2fs'%state['receive_age_s'] if fresh else '未收到反馈／数据过期，当前速度不可用')
                 if sample and fresh:
-                    values.set(('演示数据：平面速度 ' if a.demo else '机内估计：平面速度 ')+fmt(sample['speed'],' m/s')+'；转向角速度 '+fmt(sample['yaw_rate'],' rad/s')+
+                    values.set('机内估计：平面速度 '+fmt(sample['speed'],' m/s')+'；转向角速度 '+fmt(sample['yaw_rate'],' rad/s')+
                                '\n原始速度分量 v=(%.3f, %.3f, %.3f) m/s'%tuple(sample['velocity']))
                 else:values.set('当前平面速度：不可用；当前转向角速度：不可用')
                 stats.set('本段峰值：速度 '+fmt(state['peak_speed_mps'],' m/s')+'；角速度 '+fmt(state['peak_yaw_rate_rps'],' rad/s')+
@@ -125,7 +107,6 @@ def main():
             root.after(100,refresh);root.mainloop()
     finally:
         finished.set()
-        if thread:thread.join(timeout=1.)
         recorder.close()
     return 0
 

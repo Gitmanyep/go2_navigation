@@ -1,3 +1,0 @@
-# Preserve historical reports byte-for-byte; they are generated evidence, not source edits.
-simulation/validation/** -whitespace linguist-generated=true
-simulation/manifest.json linguist-generated=true

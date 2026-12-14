@@ -31,7 +31,7 @@ def doctor():
                                  path=getattr(m, '__file__', None))
         except ImportError as exc:
             modules[name] = dict(available=False, error=str(exc))
-    cfg = json.loads((ROOT/'simulation/config.json').read_text())
+    cfg = json.loads((ROOT/'config/navigation.json').read_text())
     result = dict(root=str(ROOT), commit=git('rev-parse', 'HEAD'),
                   dirty=bool(git('status', '--porcelain')), python=sys.executable,
                   architecture=platform.machine(), modules=modules,
@@ -45,23 +45,17 @@ def doctor():
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('mode', nargs='?', default='doctor', choices=(
-        'doctor', 'test', 'sim', 'gui', 'preview', 'manual-preview', 'manual-live', 'monitor', 'monitor-demo', 'data-audit', 'mapping', 'perception-demo', 'lidar-preview', 'lidar-dense-preview'))
+        'doctor', 'test', 'manual-preview', 'manual-live', 'monitor'))
     p.add_argument('--config', type=Path)
     p.add_argument('--log-root', type=Path, default=ROOT/'logs')
     a, extra = p.parse_known_args()
     if extra and extra[0] == '--':
         extra = extra[1:]
-    perception_mode=a.mode in ('data-audit','mapping','perception-demo','lidar-preview','lidar-dense-preview')
-    cfg_path = (a.config or ROOT/('config/lidar_dense_preview.json' if a.mode=='lidar-dense-preview' else 'config/lidar_preview.json' if a.mode=='lidar-preview' else 'config/perception.json' if perception_mode else 'simulation/config.json')).resolve()
+    cfg_path = (a.config or ROOT/'config/navigation.json').resolve()
     if not cfg_path.is_file():
         p.error('config file missing: '+str(cfg_path))
-    if a.mode in ('preview', 'sim', 'gui') and any(
-            x in ('--mode', '--config', '--output') or x.startswith(('--mode=', '--config=', '--output=')) for x in extra):
-        p.error('use the top-level mode/--config; output is managed by the launcher')
-    if a.mode in ('monitor','monitor-demo','data-audit','mapping','perception-demo','lidar-preview','lidar-dense-preview') and any(x in ('--output','--settings') or x.startswith(('--output=','--settings=')) for x in extra):
-        p.error('output/settings are managed by the launcher')
-    if any(x in ('--reference-preview','--audit-only') or x.startswith(('--reference-preview=','--audit-only=')) for x in extra):
-        p.error('select the top-level data-audit or lidar-preview mode')
+    if a.mode == 'monitor' and any(x == '--output' or x.startswith('--output=') for x in extra):
+        p.error('output is managed by the launcher')
     if a.mode == 'manual-preview' and '--live' in extra:
         p.error('use manual-live explicitly')
     now = datetime.datetime.now().astimezone()
@@ -90,45 +84,16 @@ def main():
     env.pop('PYTHONPATH', None)
     env.pop('PYTHONHOME', None)
     env['PYTHONNOUSERSITE'] = '1'
-    if a.mode != 'gui':
-        env.setdefault('MPLBACKEND', 'Agg')
+    env.setdefault('MPLBACKEND', 'Agg')
     py = sys.executable
-    nav = ROOT/'simulation'
     commands = []
     if a.mode == 'doctor':
         if extra: p.error('doctor takes no extra arguments')
         commands = [[py, str(Path(__file__).resolve()), '--doctor-child']]
     elif a.mode == 'test':
         if extra: p.error('test takes no extra arguments')
-        commands = [[py, '-m', 'unittest', 'discover', '-s', str(nav), '-p', 'test*.py'],
-                    [py, str(ROOT/'scripts/test_control.py')],
+        commands = [[py, str(ROOT/'scripts/test_control.py')],
                     [py, '-m', 'unittest', 'discover', '-s', str(ROOT/'tests'), '-p', 'test*.py']]
-    elif a.mode in ('sim', 'gui'):
-        commands = [[py, str(nav/'simulation.py'), '--config', str(cfg_path),
-                     *(['--gui'] if a.mode == 'gui' else ['--output', str(run/'simulation')]), *extra]]
-    elif a.mode=='perception-demo':
-        commands=[[py,str(ROOT/'perception/demo.py'),'--settings',str(cfg_path),'--output',str(run/'perception'),*extra]]
-    elif a.mode in ('preview','data-audit','mapping','lidar-preview','lidar-dense-preview'):
-        setup = Path('/opt/ros/noetic/setup.bash')
-        if not setup.exists():
-            meta['error'] = 'ROS Noetic is required for this read-only onboard adapter'
-            meta['exit_code'] = 2
-            save()
-            print(meta['error'], file=sys.stderr)
-            return 2
-        if a.mode=='lidar-dense-preview':
-            overlay=Path('/home/unitree/sound_lio_ws/devel/setup.bash')
-            if not overlay.exists():
-                meta.update(error='Livox ROS message overlay missing: '+str(overlay),exit_code=2);save();return 2
-            target=[py,str(ROOT/'perception/dense_preview.py'),'--settings',str(cfg_path),'--output',str(run/'perception'),*extra]
-        elif a.mode=='preview':
-            target=[py,str(nav/'ros_node.py'),'--mode','preview','--config',str(cfg_path),*extra]
-        else:
-            target=[py,str(ROOT/'perception/ros_node.py'),'--settings',str(cfg_path),'--output',str(run/'perception'),
-                    *(['--audit-only'] if a.mode=='data-audit' else ['--reference-preview'] if a.mode=='lidar-preview' else []),*extra]
-        setup_command='source /opt/ros/noetic/setup.bash; '
-        if a.mode=='lidar-dense-preview':setup_command+='source /home/unitree/sound_lio_ws/devel/setup.bash; '
-        commands=[['/bin/bash','-c',setup_command+'exec "$@"','go2-nav',*target]]
     else:
         if a.mode in ('manual-live','monitor'):
             py = '/home/unitree/miniforge3/envs/rl/bin/python'
@@ -138,10 +103,10 @@ def main():
             env['PYTHONPATH'] = sdk
             env['CYCLONEDDS_HOME'] = '/home/unitree/cyclonedds/install'
             env['LD_LIBRARY_PATH'] = '/home/unitree/cyclonedds/install/lib'+(':'+env['LD_LIBRARY_PATH'] if env.get('LD_LIBRARY_PATH') else '')
-        if a.mode in ('monitor','monitor-demo'):
+        if a.mode == 'monitor':
             commands = [[py,str(ROOT/'control/telemetry_monitor.py'),
-                         '--live' if a.mode=='monitor' else '--demo','--output',str(run/'telemetry'),*extra]]
-        else:
+                         '--live','--output',str(run/'telemetry'),*extra]]
+        elif a.mode in ('manual-preview', 'manual-live'):
             commands = [[py, str(ROOT/'control/manual_panel.py'),
                          *(['--live'] if a.mode == 'manual-live' else []), *extra]]
     meta['commands'] = commands

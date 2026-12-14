@@ -19,7 +19,7 @@ class SpatialROI:
                     'fine_voxel_m', 'near_voxel_m'}
         if set(self.config) - {'fine_range_m'} != required:
             raise ValueError('spatial_roi requires exactly: '+', '.join(sorted(required)))
-        if self.config['frame'] not in ('body', 'pointlio_reference'):
+        if self.config['frame'] != 'body':
             raise ValueError('unsupported spatial_roi frame')
         if expected_frame and self.config['frame'] != expected_frame:
             raise ValueError('spatial_roi frame does not match this mode: '+expected_frame)

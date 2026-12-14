@@ -1,6 +1,5 @@
 """Passive measurement tests; no real DDS, control clients or robot connection."""
 import csv
-import json
 import math
 from pathlib import Path
 import subprocess
@@ -92,21 +91,9 @@ class TelemetryTests(unittest.TestCase):
         channel.ChannelSubscriber.assert_called_once_with('rt/sportmodestate',state.SportModeState_)
         sub.Init.assert_called_once_with(callback,1)
 
-    def test_offline_launcher_records_demo_without_motion_backend(self):
+    def test_monitor_rejects_output_override_before_connecting(self):
         with tempfile.TemporaryDirectory() as folder:
-            p=subprocess.run([str(ROOT/'bin/go2-nav'),'monitor-demo','--headless','--seconds','.15',
-                              '--log-root',folder],capture_output=True,text=True)
-            self.assertEqual(p.returncode,0,p.stdout+p.stderr)
-            run=next(Path(folder).iterdir())
-            self.assertFalse(json.loads((run/'metadata.json').read_text())['robot_motion_backend_enabled'])
-            meta=json.loads((run/'telemetry/metadata.json').read_text())
-            self.assertEqual(meta['source'],'synthetic');self.assertEqual(meta['control_apis_used'],[])
-            summary=json.loads((run/'telemetry/segments.jsonl').read_text().splitlines()[0])
-            self.assertEqual(summary['source'],'synthetic')
-            with (run/'telemetry/feedback.csv').open() as f:self.assertGreaterEqual(len(list(csv.DictReader(f))),2)
-
-    def test_demo_cannot_be_switched_to_live_and_output_cannot_override_provenance(self):
-        for extra in (['--live'],['--output','/tmp/should-not-exist-go2-monitor']):
-            with tempfile.TemporaryDirectory() as folder:
-                p=subprocess.run([str(ROOT/'bin/go2-nav'),'monitor-demo','--log-root',folder,*extra],capture_output=True,text=True)
-                self.assertEqual(p.returncode,2,p.stdout+p.stderr)
+            p=subprocess.run([str(ROOT/'bin/go2-nav'),'monitor','--log-root',folder,
+                              '--output',folder],capture_output=True,text=True)
+            self.assertEqual(p.returncode,2,p.stdout+p.stderr)
+            self.assertEqual(list(Path(folder).iterdir()),[])
