@@ -1,0 +1,4 @@
+interface:
+  display_name: "Go2 系统性排障"
+  short_description: "沿真实数据链定位异常，比较正常和失败样本后验证单一假设"
+  default_prompt: "请用 $systematic-debugging 追溯故障，区分已确认的事实和待查原因。"

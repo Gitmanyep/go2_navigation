@@ -1,0 +1,4 @@
+interface:
+  display_name: "Go2 技术调研"
+  short_description: "按需查阅机器人原始资料和成熟实现，判断是否适用于当前设备"
+  default_prompt: "请用 $go2-research 查证这项技术的适用条件和实测依据，给出选型建议。"

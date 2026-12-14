@@ -1,0 +1,4 @@
+interface:
+  display_name: "Go2 工程验证"
+  short_description: "核对实际配置、静态检查和真实记录，说明实测范围与证据缺口"
+  default_prompt: "请用 $go2-verify 针对本次改动检查配置和可用实测证据，不运行仿真。"

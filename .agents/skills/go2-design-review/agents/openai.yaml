@@ -1,0 +1,4 @@
+interface:
+  display_name: "Go2 方案评审"
+  short_description: "比较 Go2 导航方案和现有实现，指出关键假设、代价及反例"
+  default_prompt: "请用 $go2-design-review 评估我的提议，比较可行方案并说明你推荐的做法。"
