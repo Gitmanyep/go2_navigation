@@ -25,7 +25,10 @@ def acquisition_state(packet, requested_at, now):
     """One fixed window measured from release, independent of plan leases."""
     if now >= requested_at + PLAN_WAIT_S:
         return 'plan_wait_timeout'
-    if not packet or packet['started'] < requested_at:
+    # A plan can have started after release but before the planner received
+    # this gesture. Never authorize or veto a new request with that old zone.
+    if (not packet or packet.get('requested_at') != requested_at
+            or packet['started'] < requested_at):
         return 'waiting_for_plan'
     reason = packet['reason']
     if reason in WAITABLE or (reason == 'ready' and packet['deadline'] <= now):
@@ -101,7 +104,10 @@ class Handoff:
                 raise ValueError('planner_replay')
             self.packet = packet
             if self.client.armed or self.client.api_owned:
-                if checked_twist(packet, time.monotonic()) is None:
+                request = self.request_time()
+                if request is None or packet.get('requested_at') != request:
+                    self.cancel(self.cancel_reason or 'plan_request_mismatch')
+                elif checked_twist(packet, time.monotonic()) is None:
                     self.cancel(packet['reason'] if packet['reason'] != 'ready' else 'plan_expired')
             else:
                 request = self.request_time()
@@ -176,17 +182,21 @@ class Handoff:
         with self.lock:
             state = 'PLANNER' if self.client.armed else 'MANUAL'
             reason = self.gate.reason
+            pressed_at = self.gate.confirmed_at
+            requested_at = self.gate.requested_at
             if not self.client.armed and self.gate.tracking_requested:
                 reason = 'waiting_for_plan'
         plan = self.packet.get('reason', 'waiting_for_plan')
         if plan == 'ready' and checked_twist(self.packet, time.monotonic()) is None:
             plan = 'plan_expired'
-        status = (state, reason, plan)
+        status = (state, reason, plan, pressed_at, requested_at)
         if status != self.last_status:
             self.last_status = status
-            print(json.dumps(dict(monotonic=time.monotonic(), owner=state, remote=reason,
-                                  plan=status[2])), flush=True)
-            self.link.send((' | '.join(status)).encode('utf-8'))
+            message = json.dumps(dict(monotonic=time.monotonic(), owner=state, remote=reason,
+                                      plan=plan, pressed_at=pressed_at, requested_at=requested_at),
+                                 allow_nan=False)
+            self.link.send(message.encode('utf-8'))
+            print(message, flush=True)
 
     def run(self):
         self.link.setblocking(False)

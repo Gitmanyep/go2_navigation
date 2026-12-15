@@ -2,25 +2,25 @@
 
 本页在 **NoMachine 连接后的机载电脑终端**使用。默认只显示原厂体素、方向目标、路径和候选速度。只有第 5 节的 `--remote-live` 模式允许遥控器授权运动，尚未实机验收。
 
-上次使用的机载仓库是 `/home/unitree/go2_physical_20261124`。如果目录不存在，先找到实际 Git 仓库并替换下面命令里的路径。以下程序均从该仓库启动，日志也保存在该仓库。
+2026-12-15 使用的机载工程目录为 `/home/unitree/go2_laptop_test_20261215_jJBZJ2`。同步文件不会自动重启运行中的进程。切换目录后请相应调整下方路径，日志保存在启动程序所在的工程目录。
 
 ## 1. 检查是否已经启动
 
 打开机载终端，复制：
 
 ```bash
-cd /home/unitree/go2_physical_20261124
+cd /home/unitree/go2_laptop_test_20261215_jJBZJ2
 pgrep -af '[n]ative/runner.py|[n]ative/obstacle_runner.py|[p]hysical_keypad.py'
 ```
 
-有输出表示对应程序可能已在运行，先确认它所属的仓库和窗口，不要重复启动。下面三步分别使用三个终端，命令执行后保持终端打开。
+有输出表示对应程序可能已在运行，先确认它所属的目录和窗口，不要重复启动。下面三步分别使用三个终端，命令执行后保持终端打开。
 
 ## 2. 原厂雷达体素桥接
 
 终端一：
 
 ```bash
-cd /home/unitree/go2_physical_20261124
+cd /home/unitree/go2_laptop_test_20261215_jJBZJ2
 ./bin/go2-native --voxel --no-radar-on --no-rviz
 ```
 
@@ -28,10 +28,10 @@ cd /home/unitree/go2_physical_20261124
 
 ## 3. 路径预览与 RViz
 
-终端二在已更新的机载仓库使用新版默认配置。
+终端二在已更新的机载工程目录使用新版默认配置。
 
 ```bash
-cd /home/unitree/go2_physical_20261124
+cd /home/unitree/go2_laptop_test_20261215_jJBZJ2
 ./bin/go2-obstacle-preview
 ```
 
@@ -46,7 +46,7 @@ cd /home/unitree/go2_physical_20261124
 终端三：
 
 ```bash
-cd /home/unitree/go2_physical_20261124
+cd /home/unitree/go2_laptop_test_20261215_jJBZJ2
 source /opt/ros/noetic/setup.bash
 unset ROS_HOSTNAME
 export ROS_MASTER_URI=http://127.0.0.1:11311
@@ -60,7 +60,7 @@ export ROS_IP=127.0.0.1
 
 ## 5. 可选的遥控器授权模式
 
-先单独核对遥控器。在机载仓库运行 `./bin/go2-nav remote-handoff-preview --iface eth0`。这个进程只读，原厂遥控器本身的按键功能仍可能生效。确认启动日志显示 `hold_s: 0.0`。同时短按 A+B，两个键完全松开后应出现 `tracking_requested: true`，再按任一键或拨杆后变回 false。若按键映射不符、机身状态不更新或原厂功能冲突，保持预览模式。按 Ctrl+C 退出只读进程。
+先单独核对遥控器。在机载工程目录运行 `./bin/go2-nav remote-handoff-preview --iface eth0`。这个进程只读，原厂遥控器本身的按键功能仍可能生效。确认启动日志显示 `hold_s: 0.0`。同时短按 A+B，两个键完全松开后应出现 `tracking_requested: true`，再按任一键或拨杆后变回 false。若按键映射不符、机身状态不更新或原厂功能冲突，保持预览模式。按 Ctrl+C 退出只读进程。
 
 **下列命令允许实机运动。** 确认原厂避障开启、机器狗已站稳、有独立停机手段且周围无人。仅在受控平地尝试。当前地面容差 20 cm 可能漏掉低矮障碍，机身包络和停止距离尚未标定。不要同时运行手动面板或其他运动程序。
 
@@ -70,7 +70,7 @@ export ROS_IP=127.0.0.1
 ./bin/go2-obstacle-preview --remote-live
 ```
 
-1. 默认显示 `LIVE | MANUAL`。先选方向或 RViz 目标，确认路径、目标和 `ready`。实机模式将数字方向锁定为一次选定的里程计系目标，最远 4 米。短程替代目标仍可更新。按 5 清除数字方向后再选可设新目标。
+1. 默认显示 `LIVE | MANUAL`。先选方向或 RViz 目标。实机模式下 Publish Point 用于地面基准和区域初始化。**每次按 A+B 前，确认机器狗当前位置周围半径 0.8 米的整圈地面安全、空旷**。两键同时按下时记录当时的有效位姿，蓝色圆固定在该位置。松开后只接受本次声明对应的新规划。撤销后清除圆，下一次重新确认。若按下时无有效位姿，保持手动。数字方向仍锁定为里程计系目标，最远 4 米，按 5 清除后可重选。
 2. 摇杆归中，所有按键松开后，同时短按 A+B，再完全松开。只需一帧新数据同时检测到 A 和 B，无需长按。松开后最多等 1 秒，RViz 显示 `LIVE | MANUAL | waiting_for_plan`。等待期间保持手动，按任意键或拨杆可取消。只有松开后开始计算、仍在有效期内的新规划通过检查，才会尝试接管。**这 1 秒内可能开始运动，无需再次按键。** 超时显示 `plan_wait_timeout`，之后即使规划恢复也不会自行接管。扫掠受阻、目标撤销或遥控器状态失效会取消等待。
    接管后显示 `LIVE | PLANNER`。原有的规划、位姿和体素有效期不变，接管后失效不再等 1 秒。线速度上限 0.50 m/s，角速度上限 0.80 rad/s。更换方向或目标会更新规划，先交还控制权再改目标更便于核对。
 3. 规划期间，任意按键（包括再次按 A 或 B）或摇杆偏离中心超过 0.08 都会撤销授权。程序请求零速度、停止和 API 交还。无有效路线、起点仅允许参考路径、扫掠失败、计划过期、低层状态超时或退出也会撤销授权。恢复后需要重新操作 A+B。
@@ -81,7 +81,7 @@ export ROS_IP=127.0.0.1
 另开终端，查看最近一次启动目录：
 
 ```bash
-cd /home/unitree/go2_physical_20261124
+cd /home/unitree/go2_laptop_test_20261215_jJBZJ2
 ls -td logs/native_lidar_* | head -1
 ls -td logs/obstacle_only_* | head -1
 ```
@@ -89,7 +89,7 @@ ls -td logs/obstacle_only_* | head -1
 查看最新规划状态：
 
 ```bash
-cd /home/unitree/go2_physical_20261124
+cd /home/unitree/go2_laptop_test_20261215_jJBZJ2
 GO2_PLAN_LOG=$(ls -td logs/obstacle_only_* | head -1)
 tail -f "$GO2_PLAN_LOG/obstacle_status.jsonl"
 ```
@@ -99,7 +99,7 @@ tail -f "$GO2_PLAN_LOG/obstacle_status.jsonl"
 查看最新雷达桥接状态：
 
 ```bash
-cd /home/unitree/go2_physical_20261124
+cd /home/unitree/go2_laptop_test_20261215_jJBZJ2
 GO2_LIDAR_LOG=$(ls -td logs/native_lidar_* | head -1)
 tail -f "$GO2_LIDAR_LOG/status.jsonl"
 ```

@@ -42,10 +42,12 @@ class RemoteHandoff:
     last_keys: int = None
     sample_status: str = 'waiting'
     duplicate_ticks: int = 0
+    confirmed_at: float = None
     requested_at: float = None
 
     def cancel(self, reason):
         self.tracking_requested = False
+        self.confirmed_at = None
         self.requested_at = None
         self.reason = reason
         self.neutral_seen = False
@@ -117,6 +119,9 @@ class RemoteHandoff:
             if self.press_started is None:
                 self.press_started = now
             self.enable_ready = now - self.press_started >= self.hold_s
+            if self.enable_ready:
+                # Preserve the first overlap through partial and full release.
+                self.confirmed_at = self.press_started
             self.reason = 'enable_buttons_held'
             return
         if keys:

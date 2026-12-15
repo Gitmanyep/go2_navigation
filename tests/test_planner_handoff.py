@@ -6,7 +6,7 @@ import struct
 import sys
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]/'control'))
 from factory_backend import FactoryVelocityClient
@@ -36,6 +36,9 @@ class RemoteTickTests(unittest.TestCase):
         gate.observe_lowstate(lowstate(5, 0), .04)
         self.assertTrue(gate.tracking_requested)
         self.assertEqual(gate.requested_at, .04)
+        self.assertEqual(gate.confirmed_at, .02)
+        gate.observe_lowstate(lowstate(6, Y), .05)
+        self.assertIsNone(gate.confirmed_at)
 
     def test_separate_button_presses_do_not_authorize(self):
         gate = RemoteHandoff()
@@ -145,15 +148,31 @@ class HandoffTests(unittest.TestCase):
         self.controller = Handoff(self.client, rx, lambda:False)
         authorize(self.controller.gate)
 
-    def plan(self, t, reason='ready'):
-        data = dict(started=t, deadline=t+.25, reason=reason, twist=[.1, 0.])
+    def plan(self, t, reason='ready', requested_at=1.3):
+        data = dict(started=t, deadline=t+.25, reason=reason, twist=[.1, 0.],requested_at=requested_at)
         self.tx.send(json.dumps(data).encode())
+
+    def test_only_acknowledged_request_can_arm(self):
+        self.plan(1.305, requested_at=None)
+        self.plan(1.306, 'sweep_blocked', requested_at=1.0)
+        self.controller.step()
+        self.assertTrue(self.controller.gate.tracking_requested)
+        self.avoid.UseRemoteCommandFromApi.assert_not_called()
+        self.plan(self.now)
+        self.controller.step()
+        self.assertTrue(self.client.armed)
+        self.now += .02
+        self.plan(self.now, requested_at=1.0)
+        self.controller.step()
+        self.assertFalse(self.client.api_owned)
 
     def test_wait_keeps_manual_until_a_new_fresh_plan(self):
         self.plan(1.0)  # Already expired at release.
         self.controller.step()
         self.controller.report()
-        self.assertIn(b'MANUAL | waiting_for_plan', self.tx.recv(4096))
+        state = json.loads(self.tx.recv(4096))
+        self.assertEqual((state['owner'],state['remote']), ('MANUAL','waiting_for_plan'))
+        self.assertEqual((state['pressed_at'],state['requested_at']), (.2,1.3))
         self.plan(1.35, 'native_input_timeout')
         self.now = 1.4
         self.controller.step()
@@ -162,7 +181,8 @@ class HandoffTests(unittest.TestCase):
         self.now = 1.49
         self.plan(self.now)
         self.controller.step()
-        self.avoid.Move.assert_called_once_with(.1, 0., 0.)
+        self.assertEqual(self.avoid.Move.call_args_list,
+                         [call(0., 0., 0.), call(0., 0., 0.), call(.1, 0., 0.)])
         self.assertTrue(self.client.api_owned)
 
     def test_timeout_is_measured_from_release_not_latest_packet(self):

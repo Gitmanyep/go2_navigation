@@ -48,7 +48,8 @@ def main():
         link.setblocking(False)
         settings=live_settings(settings)
     control_status='LIVE | WAITING FOR HANDOFF' if link else 'NO CONTROL'
-    engine=ObstaclePreview(settings, latch_direction_goal=link is not None)
+    engine=ObstaclePreview(settings, latch_direction_goal=link is not None, remote_start=link is not None)
+    requested_at=None
     rospy.init_node('go2_obstacle_only_path_preview')
     prefix='/go2/obstacle_preview/'
     pubs={k:rospy.Publisher(prefix+k,cls,queue_size=1) for k,cls in [
@@ -156,13 +157,9 @@ def main():
             if 'direction' in batch:input_one(batch['direction'])
             for e in commands:
                 if e[0]!='floor':input_one(e)
-            plan_start=time.monotonic()
-            snap=engine.snapshot(plan_start)
-            computed=time.monotonic()
             if link:
-                packet=plan_packet(engine,snap,plan_start,last_input_error)
-                link.send(json.dumps(packet,allow_nan=False).encode())
-                sent=time.monotonic()
+                # Consume the private handoff state before computing a plan.
+                # Both processes use the same host monotonic clock.
                 while True:
                     try:
                         reply=link.recv(1024)
@@ -170,8 +167,28 @@ def main():
                         break
                     if not reply:
                         raise ConnectionError('handoff_disconnected')
-                    control_status='LIVE | '+reply.decode()
-                snap.update(handoff=control_status,plan_permit=packet['reason'])
+                    state=json.loads(reply)
+                    control_status='LIVE | '+' | '.join(state[k] for k in ('owner','remote','plan'))
+                    pressed_at=state['pressed_at']
+                    requested_at=state['requested_at']
+                    if requested_at is not None and not (
+                            pressed_at is not None and 0 <= pressed_at <= requested_at <= time.monotonic()):
+                        raise ValueError('invalid_handoff_timestamps')
+                    if pressed_at != engine.zone_press:
+                        engine.remote_start_zone(pressed_at)
+                        centre=engine.start_zone_centre
+                        inputs.write(json.dumps(dict(kind='start_zone',mono=time.monotonic(),
+                            pressed_at=pressed_at,error=engine.zone_error,
+                            centre_xy=centre.tolist() if centre is not None else None))+'\n')
+            plan_start=time.monotonic()
+            snap=engine.snapshot(plan_start)
+            computed=time.monotonic()
+            if link:
+                packet=plan_packet(engine,snap,plan_start,last_input_error or engine.zone_error)
+                packet['requested_at']=requested_at
+                link.send(json.dumps(packet,allow_nan=False).encode())
+                sent=time.monotonic()
+                snap.update(handoff=control_status,plan_permit=packet['reason'],requested_at=requested_at)
             else:
                 sent=computed
             timing=dict(mono=sent,source_stamp=snap['source_stamp'],reason=snap['reason'],
@@ -182,7 +199,7 @@ def main():
                         direction_left_ms=remaining_ms(engine.direction[1],sent) if engine.direction is not None else None)
             if link:
                 deadline=packet.get('deadline')
-                timing.update(permit=packet['reason'],
+                timing.update(permit=packet['reason'],requested_at=requested_at,
                               plan_left_ms=remaining_ms(deadline,sent) if deadline is not None else None,
                               previous_left_ms=remaining_ms(previous_deadline,sent) if previous_deadline is not None else None)
                 previous_deadline=deadline

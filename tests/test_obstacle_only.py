@@ -12,6 +12,36 @@ ROOT=Path(__file__).resolve().parents[1]
 
 class DeparturePolicyTests(unittest.TestCase):
     """Scalar rules and configuration only. No generated maps or clouds."""
+    def test_remote_start_uses_pre_press_position_once(self):
+        # Pure rotation centres and unknown cell recorded on 20261215_182455.
+        s=json.loads((ROOT/'config/native_obstacle_plan.json').read_text())
+        engine=ObstaclePreview(s, remote_start=True)
+        old=np.array([-.16630521416664124,3.1940274238586426])
+        a=np.array([-.24047137796878815,2.886387348175049])
+        b=np.array([-.24039170145988464,2.8864357471466064])
+        engine.set_floor(.002000093460083008,'odom',old)
+        self.assertIsNone(engine.start_zone_centre)
+        # Two accepted pose records straddling the button timestamp.
+        engine.pose_history.extend([(1.,1.3,a),(1.2,1.5,b)])
+        engine.pose={'position':b}
+        engine.remote_start_zone(1.1)
+        np.testing.assert_array_equal(engine.start_zone_centre,a)
+        self.assertFalse(start_zone_contains(-.35-old[0],2.45-old[1],.1,.8))
+        self.assertTrue(start_zone_contains(-.35-a[0],2.45-a[1],.1,.8))
+        engine.pose_history.popleft()
+        engine.remote_start_zone(1.1)
+        np.testing.assert_array_equal(engine.start_zone_centre,a)
+        engine.remote_start_zone(None)
+        self.assertIsNone(engine.start_zone_centre)
+        engine.remote_start_zone(1.25)
+        np.testing.assert_array_equal(engine.start_zone_centre,b)
+        engine.remote_start_zone(1.6)
+        self.assertIsNone(engine.start_zone_centre)
+        self.assertEqual(engine.zone_error,'fresh_odometry_required_for_start_zone')
+        engine.remote_start_zone(1.7)
+        engine.set_floor(.002000093460083008,'odom',old)
+        self.assertEqual(engine.zone_error,'floor_changed_reconfirm_start')
+
     def test_start_zone_bounds_and_disable(self):
         s=json.loads((ROOT/'config/native_obstacle_plan.json').read_text())
         self.assertEqual(ObstaclePreview(s).start_zone_radius, .8)

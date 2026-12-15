@@ -203,7 +203,7 @@ def settings_check(s):
 
 
 class ObstaclePreview:
-    def __init__(self, settings, *, latch_direction_goal=False):
+    def __init__(self, settings, *, latch_direction_goal=False, remote_start=False):
         self.s = settings_check(dict(settings))
         self.latch_direction_goal = latch_direction_goal
         self.direction_target = None
@@ -215,6 +215,10 @@ class ObstaclePreview:
         self.area_centre = None
         self.start_zone_radius = self.s['start_zone_radius_m'] if self.s.get('start_assumed_safe') else 0.
         self.start_zone_centre = None
+        self.remote_start = remote_start
+        self.zone_press = None
+        self.zone_error = None
+        self.pose_history = deque(maxlen=64)
         self.goal = None
         self.direction = None
         self.source_stamp = 0.
@@ -244,6 +248,27 @@ class ObstaclePreview:
         self.received_points = self.ground_points = self.out_of_envelope_points = 0
         self.voxel_clock.invalidate()
 
+    def remote_start_zone(self, pressed_at):
+        """One fixed odom centre per A+B chord. Never use a post-press pose."""
+        if not self.remote_start or pressed_at == self.zone_press:
+            return
+        self.zone_press = pressed_at
+        self.zone_error = None
+        self.start_zone_centre = None
+        if pressed_at is None or not self.start_zone_radius:
+            return
+        if self.floor_z is None:
+            self.zone_error = 'click_floor_to_declare_flat_test_area'
+            return
+        for received, deadline, xy in reversed(self.pose_history):
+            if received <= pressed_at:
+                if (pressed_at <= deadline and self.pose is not None
+                        and np.linalg.norm(self.pose['position'][:2]-xy) <= self.start_zone_radius):
+                    self.start_zone_centre = xy.copy()
+                    return
+                break
+        self.zone_error = 'fresh_odometry_required_for_start_zone'
+
     def set_floor(self, z, frame, centre=None, *, mono=None):
         if frame != self.s['fixed_frame'] or not math.isfinite(z):
             raise ValueError('floor_frame_or_value_invalid')
@@ -253,7 +278,12 @@ class ObstaclePreview:
         anchor_xy = np.asarray(centre if centre is not None else xy, float)
         if anchor_xy.shape != (2,) or not np.isfinite(anchor_xy).all():
             raise ValueError('invalid_ground_anchor')
-        if self.start_zone_radius:
+        if self.remote_start:
+            self.start_zone_centre = None
+            self.pose_history.clear()
+            if self.zone_press is not None:
+                self.zone_error = 'floor_changed_reconfirm_start'
+        elif self.start_zone_radius:
             if self.pose is None or not self.pose_clock.valid(time.monotonic() if mono is None else mono):
                 raise ValueError('fresh_odometry_required_for_start_zone')
             # The operator confirms the area around the robot, not the RViz click.
@@ -319,6 +349,10 @@ class ObstaclePreview:
                     self.restart_required=True
                     raise ValueError('pose_jump_restart_required')
             self.pose = dict(stamp=stamp, position=p.copy(), quaternion=q.copy())
+            if self.remote_start:
+                if jump:
+                    self.pose_history.clear()
+                self.pose_history.append((mono, self.pose_clock.deadline, p[:2].copy()))
             if self.floor_z is not None and self.area_centre is None:
                 self.area_centre = p[:2].copy()
                 self.floor_pose = p.copy()
@@ -326,6 +360,7 @@ class ObstaclePreview:
             return True
         except ValueError as exc:
             self.start_zone_centre = None
+            self.pose_history.clear()
             self.pose_clock.invalidate(str(exc)); self.last_error = str(exc)
             return False
 
@@ -458,6 +493,7 @@ class ObstaclePreview:
                    sweep=dict(state='not_checked'), sweep_visual=None,
                    start_clearance_override=False, start_clearance_cells=0,
                    start_zone_radius_m=self.start_zone_radius,
+                   start_zone_pressed_at=self.zone_press, start_zone_error=self.zone_error,
                    start_zone_centre_xy=(self.start_zone_centre.tolist() if self.start_zone_centre is not None else None),
                    terrain_analysis_enabled=False, free_space_verified=False, traversability_suitable_for_control=False,
                    assumed_self_mask_radius_m=self.s.get('preview_assumed_self_radius_m',0.),
