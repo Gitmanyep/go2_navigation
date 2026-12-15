@@ -5,6 +5,7 @@
     "cloud": "/go2/native/voxel_decoded"
   },
   "floor_z_m": null,
+  "auto_floor": true,
   "ground_model": "local",
   "ground_fit_max_slope_deg": 30.0,
   "ground_tolerance_m": 0.20,

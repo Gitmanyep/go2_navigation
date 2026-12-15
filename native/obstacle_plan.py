@@ -11,7 +11,7 @@ import numpy as np
 from scipy.ndimage import distance_transform_edt, binary_dilation, label
 from scipy.spatial.transform import Rotation
 from native.footprint_sweep import check_sweep, initial_body_overlap
-from native.local_ground import estimate as estimate_ground
+from native.local_ground import estimate as estimate_ground, nearby_floor
 
 class StreamLease:
     """Bound receipt age and later backlog without changing the source epoch."""
@@ -161,6 +161,8 @@ def start_zone_contains(dx, dy, resolution, radius):
 
 
 def settings_check(s):
+    if type(s.setdefault('auto_floor', False)) is not bool:
+        raise ValueError('invalid_setting:auto_floor')
     if type(s.get('start_assumed_safe',False)) is not bool:
         raise ValueError('invalid_setting:start_assumed_safe')
     zone_radius = s.setdefault('start_zone_radius_m', 0.)
@@ -211,6 +213,10 @@ class ObstaclePreview:
         self.pose_clock = StreamLease(timeout=self.s['pose_timeout_s'])
         self.pose = None
         self.floor_z = self.s.get('floor_z_m')
+        self.floor_source = 'preset' if self.floor_z is not None else 'manual_required'
+        if self.floor_z is None and self.s['ground_model']=='local' and self.s['auto_floor']:
+            self.floor_source = 'searching'
+        self.floor_samples = deque(maxlen=3)
         self.ground_anchor = None
         self.area_centre = None
         self.start_zone_radius = self.s['start_zone_radius_m'] if self.s.get('start_assumed_safe') else 0.
@@ -258,7 +264,8 @@ class ObstaclePreview:
         if pressed_at is None or not self.start_zone_radius:
             return
         if self.floor_z is None:
-            self.zone_error = 'click_floor_to_declare_flat_test_area'
+            self.zone_error = ('auto_floor_not_ready' if self.floor_source == 'searching'
+                               else 'click_floor_to_declare_flat_test_area')
             return
         for received, deadline, xy in reversed(self.pose_history):
             if received <= pressed_at:
@@ -269,7 +276,7 @@ class ObstaclePreview:
                 break
         self.zone_error = 'fresh_odometry_required_for_start_zone'
 
-    def set_floor(self, z, frame, centre=None, *, mono=None):
+    def set_floor(self, z, frame, centre=None, *, mono=None, automatic=False):
         if frame != self.s['fixed_frame'] or not math.isfinite(z):
             raise ValueError('floor_frame_or_value_invalid')
         xy = self.pose['position'][:2] if self.pose else centre
@@ -283,11 +290,13 @@ class ObstaclePreview:
             self.pose_history.clear()
             if self.zone_press is not None:
                 self.zone_error = 'floor_changed_reconfirm_start'
-        elif self.start_zone_radius:
+        elif self.start_zone_radius and not automatic:
             if self.pose is None or not self.pose_clock.valid(time.monotonic() if mono is None else mono):
                 raise ValueError('fresh_odometry_required_for_start_zone')
             # The operator confirms the area around the robot, not the RViz click.
             self.start_zone_centre = xy.copy()
+        self.floor_source = 'auto' if automatic else 'manual'
+        self.floor_samples.clear()
         self.floor_z = float(z)
         self.ground_anchor = np.r_[anchor_xy,self.floor_z]
         self.floor_pose = self.pose['position'].copy() if self.pose else None
@@ -295,6 +304,41 @@ class ObstaclePreview:
         self.goal = self.direction = None
         self._reset_evidence(mono)
         self.last_error = 'waiting_for_voxels_after_area_reset'
+
+    def _confirm_floor(self, candidate):
+        """Require three consecutive observations of the same nearby patch."""
+        if candidate is None:
+            self.floor_samples.clear()
+            self.last_error = 'auto_floor_no_support'
+            return None
+        if any(np.linalg.norm(candidate[:2]-old[:2]) > .15 or
+               abs(candidate[2]-old[2]) > .05+1e-6 for old in self.floor_samples):
+            self.floor_samples.clear()
+        self.floor_samples.append(candidate)
+        if len(self.floor_samples) < self.floor_samples.maxlen:
+            self.last_error = 'auto_floor_confirming'
+            return None
+        return np.r_[candidate[:2], np.median([p[2] for p in self.floor_samples])]
+
+    def _initialize_floor(self, points, stamp):
+        now = time.monotonic()
+        if (self.pose is None or not self.pose_clock.valid(now) or not self.voxel_clock.valid(now)
+                or abs(stamp-self.pose['stamp']) > self.s['max_pair_skew_s']):
+            self.floor_samples.clear()
+            self.last_error = 'auto_floor_waiting_for_fresh_pair'
+            return
+        previous = self.floor_samples[-1][:2] if self.floor_samples else None
+        candidate = nearby_floor(points, self.pose['position'], self.s, self.current_voxel_size, previous)
+        anchor = self._confirm_floor(candidate)
+        if anchor is not None:
+            now = time.monotonic()
+            if not self.pose_clock.valid(now) or not self.voxel_clock.valid(now):
+                self.floor_samples.clear()
+                self.last_error = 'auto_floor_waiting_for_fresh_pair'
+                return
+            # Use the same reset barrier as manual selection. No authorization
+            # or inferred safe circle. Only a subsequent cloud can supply a route.
+            self.set_floor(anchor[2], self.s['fixed_frame'], anchor[:2], mono=now, automatic=True)
 
     def set_goal(self, xy, frame):
         xy = np.asarray(xy, float)
@@ -324,6 +368,8 @@ class ObstaclePreview:
                 raise ValueError('odometry_frame_mismatch')
             if p.shape != (3,) or q.shape != (4,) or not np.isfinite(p).all() or not np.isfinite(q).all() or abs(np.linalg.norm(q)-1.) > .01:
                 raise ValueError('invalid_odometry')
+            if self.floor_samples and not self.pose_clock.valid(mono):
+                self.floor_samples.clear()
             self.pose_clock.observe(stamp, frame, mono)
             jump = self.pose is not None and np.linalg.norm(p-self.pose['position']) > 1.
             if self.start_zone_centre is not None and (
@@ -331,6 +377,7 @@ class ObstaclePreview:
                 self.start_zone_centre = None
             moved = self.floor_pose is not None and np.linalg.norm(p-self.floor_pose) > .25
             if jump or moved:
+                self.floor_samples.clear()
                 # Hand off only a measured anchor. A fresh cloud must still
                 # confirm it before any of the new window can count as ground.
                 if self.s['ground_model']=='local':
@@ -361,6 +408,7 @@ class ObstaclePreview:
         except ValueError as exc:
             self.start_zone_centre = None
             self.pose_history.clear()
+            self.floor_samples.clear()
             self.pose_clock.invalidate(str(exc)); self.last_error = str(exc)
             return False
 
@@ -377,16 +425,17 @@ class ObstaclePreview:
                 raise ValueError('invalid_voxel_array')
             if not np.isfinite(a).all() or np.any(np.abs(a) > 1e5):
                 raise ValueError('nonfinite_or_unbounded_voxel')
+            if self.floor_samples and (not self.voxel_clock.valid(mono)
+                                       or stamp-self.source_stamp > self.s['input_timeout_s']):
+                self.floor_samples.clear()
             self.voxel_clock.observe(stamp, frame, mono)
             self.source_stamp = stamp
             self.received_points = len(a)
-            if self.floor_z is None or self.area_centre is None:
-                self.voxel_clock.invalidate()
-                self.last_error = 'click_floor_to_declare_flat_test_area'
-                return False
             if voxel_size is not None:
                 if not math.isfinite(voxel_size) or not .005 <= voxel_size <= 1:
                     raise ValueError('invalid_voxel_size')
+                if self.current_voxel_size != voxel_size:
+                    self.floor_samples.clear()
                 self.current_voxel_size = float(voxel_size)
                 # A size change changes the swept volume; keep the larger size
                 # for old obstacle cells too until an explicit test-area reset.
@@ -395,6 +444,13 @@ class ObstaclePreview:
                     self.voxel_size_verified = True
                 else:
                     self.voxel_size = max(self.voxel_size, float(voxel_size))
+            if self.floor_z is None or self.area_centre is None:
+                if self.floor_source == 'searching':
+                    self._initialize_floor(a, stamp)
+                else:
+                    self.voxel_clock.invalidate()
+                    self.last_error = 'click_floor_to_declare_flat_test_area'
+                return False
             # Use the current resolution for Z classification. Retain the
             # larger historical size only for conservative XY inflation.
             half = self.current_voxel_size*.5
@@ -445,6 +501,7 @@ class ObstaclePreview:
             self.last_error = None
             return True
         except ValueError as exc:
+            self.floor_samples.clear()
             self.voxel_clock.invalidate(str(exc)); self.last_error = str(exc)
             return False
 
@@ -487,6 +544,7 @@ class ObstaclePreview:
         out = dict(valid=False, reason=self.last_error or 'waiting_for_native_inputs', frame=self.s['fixed_frame'],
                    source_stamp=self.source_stamp, origin=origin, resolution=res, grid=grid,
                    path=[], candidate=[0.,0.], goal=None, floor_z=self.floor_z,
+                   floor_source=self.floor_source, floor_confirmation_frames=len(self.floor_samples),
                    pose=self.pose, obstacle_cells=len(self.obstacles), assumption='ground_candidates_with_declared_start',
                    ground_model=self.s['ground_model'],
                    planned_distance_m=None, ground_coverage_ratio=None,
@@ -504,9 +562,14 @@ class ObstaclePreview:
         if self.restart_required or self.voxel_clock.restart_required or self.pose_clock.restart_required:
             out['reason'] = 'source_or_pose_jump_restart_required'; return out
         if not self.pose_clock.valid(mono) or not self.voxel_clock.valid(mono):
+            if self.floor_source == 'searching' and self.last_error in (
+                    'auto_floor_confirming','auto_floor_no_support'):
+                self.floor_samples.clear()
+                out.update(reason='auto_floor_waiting_for_fresh_pair',floor_confirmation_frames=0)
+                return out
             out['reason'] = self.last_error or 'native_input_timeout'; return out
         if self.floor_z is None or self.area_centre is None:
-            out['reason'] = 'click_floor_to_declare_flat_test_area'; return out
+            out['reason'] = self.last_error or 'click_floor_to_declare_flat_test_area'; return out
         if abs(self.source_stamp-self.pose['stamp']) > self.s['max_pair_skew_s']:
             out['reason'] = 'voxel_odometry_time_mismatch'; return out
         xy, inside, ground, obstacle, low, unresolved, missing = self._project_evidence(

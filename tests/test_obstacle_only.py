@@ -81,6 +81,58 @@ class GroundParameterTests(unittest.TestCase):
     def setUp(self):
         self.s=json.loads((ROOT/'config/native_obstacle_plan.json').read_text())
 
+    def test_auto_floor_is_only_for_unset_local_ground(self):
+        self.assertEqual(ObstaclePreview(self.s).floor_source,'searching')
+        self.assertEqual(ObstaclePreview(dict(self.s,floor_z_m=0.)).floor_source,'preset')
+        for config in (dict(self.s,ground_model='fixed'),dict(self.s,auto_floor=False)):
+            self.assertEqual(ObstaclePreview(config).floor_source,'manual_required')
+        with self.assertRaisesRegex(ValueError,'auto_floor'):
+            ObstaclePreview(dict(self.s,auto_floor='false'))
+
+    def test_floor_confirmation_requires_consistent_estimates(self):
+        # Pure confirmation arithmetic on anchor coordinates, no voxel input.
+        engine=ObstaclePreview(self.s)
+        xy=[-.35199666023254395,5.304425239562988]
+        for z in (-.05,0.):
+            self.assertIsNone(engine._confirm_floor(np.r_[xy,z]))
+        self.assertIsNone(engine._confirm_floor(np.r_[xy,.05]))
+        self.assertEqual(len(engine.floor_samples),1)
+        self.assertIsNone(engine._confirm_floor(None))
+        self.assertFalse(engine.floor_samples)
+        engine._confirm_floor(np.r_[xy,.05])
+        engine._confirm_floor(np.r_[xy,0.])
+        anchor=engine._confirm_floor(np.r_[xy,0.])
+        self.assertEqual(anchor[2],0.)
+        self.assertIsNone(engine.start_zone_centre)
+
+    def test_manual_floor_cancels_pending_confirmation(self):
+        engine=ObstaclePreview(self.s, remote_start=True)
+        engine._confirm_floor(np.array([-.35,5.30,.002]))
+        engine._confirm_floor(np.array([-.05,3.15,.002]))
+        self.assertEqual(len(engine.floor_samples),1)
+        engine.set_floor(.002,'odom',[-.05,3.15],mono=2927.286772065)
+        self.assertFalse(engine.floor_samples)
+        self.assertEqual(engine.floor_source,'manual')
+        self.assertIsNone(engine.start_zone_centre)
+        self.assertFalse(engine.voxel_clock.valid(engine.reset_mono))
+
+    def test_auto_floor_never_declares_a_safe_zone(self):
+        for live in (False,True):
+            engine=ObstaclePreview(self.s, remote_start=live)
+            engine.set_floor(.002,'odom',[-.05,3.15],mono=2927.286772065,automatic=True)
+            self.assertEqual(engine.floor_source,'auto')
+            self.assertIsNone(engine.start_zone_centre)
+            self.assertFalse(engine.voxel_clock.valid(engine.reset_mono))
+
+    def test_early_remote_request_cannot_carry_over_floor_initialization(self):
+        engine=ObstaclePreview(self.s,remote_start=True)
+        engine.remote_start_zone(3083.296767805)
+        self.assertEqual(engine.zone_error,'auto_floor_not_ready')
+        engine.set_floor(.002,'odom',[-.05,3.15],automatic=True)
+        engine.remote_start_zone(3083.296767805)
+        self.assertEqual(engine.zone_error,'floor_changed_reconfirm_start')
+        self.assertIsNone(engine.start_zone_centre)
+
     def test_ground_profile(self):
         self.assertEqual(ObstaclePreview(self.s).s['ground_model'],'local')
         ObstaclePreview(dict(self.s,ground_model='fixed'))
@@ -275,7 +327,7 @@ class ObstacleOnlyTests(unittest.TestCase):
         s=self.e.snapshot(10.8);self.assertFalse(s['valid']);self.assertEqual(s['reason'],'voxel_odometry_time_mismatch')
 
     def test_floor_must_be_selected_or_configured_without_terrain_estimation(self):
-        self.s['floor_z_m']=None;self.e=ObstaclePreview(self.s)
+        self.s.update(floor_z_m=None,auto_floor=False);self.e=ObstaclePreview(self.s)
         self.pose();self.assertFalse(self.cloud([[1.,0.,.4]]))
         self.assertEqual(self.e.snapshot(10.)['reason'],'click_floor_to_declare_flat_test_area')
         self.e.set_floor(0.,'odom');self.pose(1000.1,10.1);self.cloud(self.floor()+[[1.,0.,.4]],1000.1,10.1)

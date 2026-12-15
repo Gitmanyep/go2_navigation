@@ -52,7 +52,7 @@ def _planes(base, res, gradient, noise):
     return height, gx, gy
 
 
-def _connected(base, height, seed, jump, noise):
+def _components(base, height, jump, noise):
     """Only join observed side neighbours with compatible steps and trends."""
     index = np.arange(base.size).reshape(base.shape)
     edges = []
@@ -64,7 +64,63 @@ def _connected(base, height, seed, jump, noise):
     i, j = (np.concatenate(side) for side in zip(*edges))
     graph = csr_matrix((np.ones(len(i), bool), (i,j)), shape=(base.size,base.size))
     _, labels = connected_components(graph, directed=False)
-    return labels.reshape(base.shape) == labels[seed]
+    return labels.reshape(base.shape)
+
+
+def _limits(settings, voxel_size):
+    res = settings['grid_resolution_m']
+    band = settings['ground_tolerance_m']
+    gradient = math.tan(math.radians(settings['ground_fit_max_slope_deg']))
+    noise = min(band, .5*voxel_size + .25*res*gradient)
+    jump = min(band, max(voxel_size, res*gradient)) + 1e-6
+    return gradient, noise, jump
+
+
+def nearby_floor(points, position, settings, voxel_size, previous_xy=None):
+    """Choose an observed patch outside the body, only during initialization."""
+    res = settings['grid_resolution_m']
+    centre = position[:2]
+    body = max(settings['robot_radius_m'], .5*math.hypot(
+        settings.get('robot_length_m', .67), settings.get('robot_width_m', .36)))
+    reach = min(1.5, settings['preview_radius_m'])
+    near = points[np.linalg.norm(points[:,:2]-centre, axis=1) <= reach]
+    if not len(near):
+        return None
+    cells = np.floor(near[:,:2]/res).astype(int)
+    origin = cells.min(axis=0)
+    x, y = (cells-origin).T
+    low = np.full((y.max()+1, x.max()+1), np.inf)
+    high = np.full_like(low, -np.inf)
+    np.minimum.at(low, (y,x), near[:,2])
+    np.maximum.at(high, (y,x), near[:,2])
+    yy, xx = np.indices(low.shape)
+    xy = (origin + np.stack((xx,yy), axis=-1) + .5)*res
+    r = np.linalg.norm(xy-centre, axis=-1)
+    # Reject entire vertical columns before fitting. Never crop the cloud
+    # used later for obstacle detection or count an unobserved cell as support.
+    usable = (np.isfinite(low) & (r >= body + res*math.sqrt(.5)) & (high-low <= .10+1e-6)
+              & (low >= position[2]-.60) & (high <= position[2]-.10))
+    base = np.where(usable, low, np.nan)
+    gradient, noise, jump = _limits(settings, voxel_size)
+    height, _, _ = _planes(base, res, gradient, noise)
+    labels = _components(base, height, jump, min(jump, 1.5*noise))
+    fitted = np.isfinite(height)
+    counts = np.bincount(labels.ravel())
+    candidates = fitted & (r <= .8) & (counts[labels] >= 7)
+    if not candidates.any():
+        return None
+    # Prefer the same patch over a different equally near side of the dog.
+    distance = r if previous_xy is None else np.linalg.norm(xy-previous_xy, axis=-1)
+    indices = np.flatnonzero(candidates)
+    for index in indices[np.argsort(distance.ravel()[indices])]:
+        i, j = np.unravel_index(index, r.shape)
+        patch = (labels == labels[i,j]) & (np.linalg.norm(xy-xy[i,j], axis=-1) <= .30+1e-6)
+        if patch.sum() < 7:
+            continue
+        z = float(np.median(base[patch]))
+        if abs(z-height[i,j]) <= noise:
+            return np.r_[xy[i,j], z]
+    return None
 
 
 def estimate(points, centre, anchor, settings, voxel_size):
@@ -75,9 +131,7 @@ def estimate(points, centre, anchor, settings, voxel_size):
     """
     res = settings['grid_resolution_m']
     band = settings['ground_tolerance_m']
-    gradient = math.tan(math.radians(settings['ground_fit_max_slope_deg']))
-    noise = min(band, .5*voxel_size + .25*res*gradient)
-    jump = min(band, max(voxel_size, res*gradient)) + 1e-6
+    gradient, noise, jump = _limits(settings, voxel_size)
     info = dict(model='local', state='insufficient_support', fit_cells=0,
                 anchor_xyz=anchor.tolist() if anchor is not None else None,
                 fit_residual_limit_m=noise)
@@ -112,8 +166,8 @@ def estimate(points, centre, anchor, settings, voxel_size):
         info['state'] = 'anchor_unconfirmed'
         return unknown()
     k = np.argmin(np.where(candidates, distance, np.inf))
-    seed = rows[k]*base.shape[1]+cols[k]
-    connected = _connected(base, height, seed, jump, min(jump, 1.5*noise))
+    labels = _components(base, height, jump, min(jump, 1.5*noise))
+    connected = labels == labels[rows[k],cols[k]]
     if connected.sum() < 7:
         return unknown()
     near = np.linalg.norm(xy-centre,axis=1)

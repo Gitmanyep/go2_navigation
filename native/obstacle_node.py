@@ -94,7 +94,12 @@ def main():
                 if len(m.data)>32000000:raise ValueError('oversized_voxel_message')
                 info=metadata.get('details',{}).get('voxel_decoded',{})
                 size=info.get('resolution_m') if info.get('frame')==m.header.frame_id else None
+                initializing=engine.floor_source=='searching'
                 engine.cloud_input(m.header.stamp.to_sec(),pointcloud_xyz(m),m.header.frame_id,mono,size)
+                if initializing and engine.floor_source=='auto':
+                    inputs.write(json.dumps(dict(kind='auto_floor',mono=engine.reset_mono,
+                        anchor_xyz=engine.ground_anchor.tolist(),area_centre=engine.area_centre.tolist(),
+                        source_stamp=engine.source_stamp))+'\n')
             elif kind=='metadata':
                 if len(m.data)<100000:metadata=json.loads(m.data)
             elif kind=='floor':
@@ -117,6 +122,7 @@ def main():
             error=last_input_error=kind+':'+str(exc)
             if kind=='cloud':engine.voxel_clock.invalidate(last_input_error)
             if kind=='odom':engine.pose_clock.invalidate(last_input_error)
+            if kind in ('cloud','odom'):engine.floor_samples.clear()
             if kind=='goal' or (kind=='direction' and engine.direction is not None):
                 engine.goal=engine.direction=None
         if kind in ('floor','goal','direction'):
@@ -222,6 +228,10 @@ def main():
             if snap['pose']:
                 label.pose.position.x,label.pose.position.y,z=snap['pose']['position'];label.pose.position.z=z+.7
             label.text=control_status+'\n'+snap['ground_model'].upper()+' GROUND | '+snap['reason']+'   v %.2f   w %.2f'%tuple(snap['candidate'])
+            if snap['floor_source']=='searching':
+                label.text+='\nAUTO FLOOR %d/3 | Publish Point: manual'%snap['floor_confirmation_frames']
+            elif snap['floor_z'] is not None:
+                label.text+='\n%s FLOOR %.2f m'%(snap['floor_source'].upper(),snap['floor_z'])
             if snap['valid'] and snap['start_zone_centre_xy'] is not None:
                 label.text+='\nFIXED START %.2f m | assumed %d cells'%(snap['start_zone_radius_m'],snap['assumed_start_cells'])
             if snap['start_clearance_override']:
