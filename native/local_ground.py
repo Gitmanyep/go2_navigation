@@ -2,7 +2,7 @@
 import math
 
 import numpy as np
-from scipy.ndimage import distance_transform_edt
+from scipy.ndimage import convolve, distance_transform_edt
 from scipy.sparse import csr_matrix
 from scipy.sparse.csgraph import connected_components
 
@@ -15,12 +15,15 @@ def _gradient(count, xx, yy, xy, xz, yz):
     return (yy*xz-xy*yz)/denom, (xx*yz-xy*xz)/denom, usable
 
 
-def _fit(x, y, z, keep):
+def _fit(x, y, z, keep, weights=None):
     """Centred least squares for a batch of small neighbourhoods, in cell units."""
     count = keep.sum(axis=1)
-    n = np.maximum(count, 1)
+    n = np.maximum(count if weights is None else weights.sum(axis=1), 1e-12)
 
     def mean(values):
+        if weights is not None:
+            # The IRLS caller replaces missing samples with finite zeros.
+            return (weights*values).sum(axis=1)/n
         return np.where(keep, values, 0.).sum(axis=1) / n
 
     mx, my, mz = mean(x), mean(y), mean(z)
@@ -52,14 +55,120 @@ def _planes(base, res, gradient, noise):
     return height, gx, gy
 
 
-def _components(base, height, jump, noise):
+def _lower_median(low, x, y, z, thickness):
+    """Median of the bottom layer only. Keep the raw minimum separately."""
+    keep = z <= low[y,x] + thickness + 1e-6
+    keys = y[keep]*low.shape[1] + x[keep]
+    if not len(keys):
+        return low.copy()
+    values = z[keep]
+    order = np.lexsort((values, keys))
+    keys, values = keys[order], values[order]
+    starts = np.r_[0, np.flatnonzero(np.diff(keys))+1]
+    ends = np.r_[starts[1:], len(keys)]
+    mid = starts+ends
+    base = low.copy()
+    base.flat[keys[starts]] = .5*(values[(mid-1)//2]+values[mid//2])
+    return base
+
+
+def _huber_weights(residual, delta):
+    return delta / np.maximum(delta, np.abs(residual))
+
+
+def _wide_fit(base, rows, cols, res, gradient, delta):
+    """9x9 Huber IRLS, excluding the query. Require independent local support."""
+    v, u = np.mgrid[-4:5, -4:5].reshape(2,-1)
+    padded = np.pad(base, 4, constant_values=np.nan)
+    z = padded[rows[:,None]+4+v, cols[:,None]+4+u] - base[rows,cols,None]
+    reach = np.hypot(u,v)*res*gradient + 2*delta
+    keep = (np.abs(z) <= reach) & ((u != 0) | (v != 0))
+    z = np.where(keep,z,0.)
+    a, b, c, ok = _fit(u,v,z,keep)
+    for _ in range(2):
+        error = z - (a[:,None]*u+b[:,None]*v+c[:,None])
+        a, b, c, enough = _fit(u,v,z,keep,weights=keep*_huber_weights(error,delta))
+        ok &= enough
+    error = z - (a[:,None]*u+b[:,None]*v+c[:,None])
+    inliers = keep & (np.abs(error) <= delta+1e-6)
+    core = inliers & (np.abs(u)<=2) & (np.abs(v)<=2)
+    # Large windows cannot replace absent or collinear 5x5 observations.
+    _, _, _, spread = _fit(u,v,z,core)
+    count = inliers.sum(axis=1)
+    valid = (ok & spread & (count >= 12) & (3*count >= 2*keep.sum(axis=1))
+             & (np.hypot(a,b) <= gradient*res) & (np.abs(c) <= delta+1e-6))
+    return base[rows,cols]+c, a/res, b/res, valid
+
+
+def _surface(base, xy, centre, settings, voxel_size, info):
+    """Bounded second pass, prioritizing nearby uncertain cells."""
+    res = settings['grid_resolution_m']
+    gradient, noise, jump = _limits(settings, voxel_size)
+    height, gx, gy = _planes(base, res, gradient, noise)
+    if not settings.get('ground_multiscale', False):
+        return height, gx, gy, None
+    delta = min(settings['ground_huber_delta_m'], settings['ground_tolerance_m'])
+    observed = np.isfinite(base)
+    local = np.isfinite(height)
+    suspect = ~local | (np.abs(base-height) > .75*noise)
+    for axis in (0,1):
+        # A consistent slope needs no second pass, even on a long uphill.
+        change = ((np.abs(np.diff(base,axis=axis)) > jump)
+                  | (np.abs(np.diff(base-height,axis=axis)) > noise))
+        sides = np.moveaxis(suspect,axis,0)
+        sides[:-1] |= np.moveaxis(change,axis,0)
+        sides[1:] |= np.moveaxis(change,axis,0)
+    # Do not spend the refinement budget on gaps or isolated returns.
+    support = convolve(observed.astype(np.int16), np.ones((5,5),np.int16), mode='constant')
+    suspect &= observed & (support >= 7)
+    wide = np.zeros_like(observed)
+    rows, cols = np.nonzero(suspect)
+    limit = settings['ground_refine_max_cells']
+    info.update(small_fit_cells=int(local.sum()), refine_candidates=len(rows), huber_delta_m=delta,
+                refined_cells=min(len(rows),limit), refine_skipped=max(0,len(rows)-limit),
+                wide_fit_cells=0, recovered_cells=0)
+    if not len(rows):
+        return height, gx, gy, wide
+    if len(rows) > limit:
+        priority = np.argsort(np.linalg.norm(xy[rows,cols]-centre,axis=1), kind='stable')[:limit]
+        rows, cols = rows[priority], cols[priority]
+    h, dx, dy, ok = _wide_fit(base,rows,cols,res,gradient,delta)
+    known = local[rows,cols]
+    ok &= ~known | (np.abs(h-height[rows,cols]) <= noise)
+    # Unchecked or conflicting candidate cells remain unknown.
+    height[suspect] = np.nan
+    selected = rows[ok], cols[ok]
+    height[selected], gx[selected], gy[selected] = h[ok], dx[ok], dy[ok]
+    wide[selected] = True
+    info.update(wide_fit_cells=int(ok.sum()), recovered_cells=int((ok & ~known).sum()))
+    return height, gx, gy, wide
+
+
+def _isolated_join(dz, trend, jump, both_fitted, ledge):
+    """Allow opposing 5 cm deviations only with corroborated local trends."""
+    return (both_fitted & np.logical_not(ledge) & (np.abs(dz) > jump)
+            & (np.abs(dz) <= .10+1e-6) & (np.abs(trend) <= jump)
+            & (np.abs(dz-trend) <= .10+1e-6))
+
+
+def _components(base, height, jump, noise, wide=None):
     """Only join observed side neighbours with compatible steps and trends."""
     index = np.arange(base.size).reshape(base.shape)
     edges = []
-    for left, right in ((index[:,:-1], index[:,1:]), (index[:-1], index[1:])):
+    for left, right in ((index[:,:-1], index[:,1:]), (index.T[:,:-1], index.T[:,1:])):
         dz = base.ravel()[right] - base.ravel()[left]
         trend = height.ravel()[right] - height.ravel()[left]
         join = (np.abs(dz) <= jump) & (np.abs(dz-trend) <= noise)
+        if wide is not None:
+            # An isolated quantization jump can be explained by agreement
+            # across both windows. Parallel, same-sign steps remain barriers.
+            sharp = np.abs(dz) > jump
+            edge = np.where(sharp,np.sign(dz),0)
+            pair = (edge[1:] != 0) & (edge[1:] == edge[:-1])
+            ledge = np.zeros_like(sharp)
+            ledge[1:] |= pair
+            ledge[:-1] |= pair
+            join |= _isolated_join(dz, trend, jump, wide.ravel()[left] & wide.ravel()[right], ledge)
         edges.append((left[join], right[join]))
     i, j = (np.concatenate(side) for side in zip(*edges))
     graph = csr_matrix((np.ones(len(i), bool), (i,j)), shape=(base.size,base.size))
@@ -100,10 +209,12 @@ def nearby_floor(points, position, settings, voxel_size, previous_xy=None):
     # used later for obstacle detection or count an unobserved cell as support.
     usable = (np.isfinite(low) & (r >= body + res*math.sqrt(.5)) & (high-low <= .10+1e-6)
               & (low >= position[2]-.60) & (high <= position[2]-.10))
+    if settings.get('ground_multiscale', False):
+        low = _lower_median(low, x, y, near[:,2], min(voxel_size, .05))
     base = np.where(usable, low, np.nan)
-    gradient, noise, jump = _limits(settings, voxel_size)
-    height, _, _ = _planes(base, res, gradient, noise)
-    labels = _components(base, height, jump, min(jump, 1.5*noise))
+    _, noise, jump = _limits(settings, voxel_size)
+    height, _, _, wide = _surface(base, xy, centre, settings, voxel_size, {})
+    labels = _components(base, height, jump, min(jump, 1.5*noise), wide)
     fitted = np.isfinite(height)
     counts = np.bincount(labels.ravel())
     candidates = fitted & (r <= .8) & (counts[labels] >= 7)
@@ -131,8 +242,9 @@ def estimate(points, centre, anchor, settings, voxel_size):
     """
     res = settings['grid_resolution_m']
     band = settings['ground_tolerance_m']
-    gradient, noise, jump = _limits(settings, voxel_size)
+    _, noise, jump = _limits(settings, voxel_size)
     info = dict(model='local', state='insufficient_support', fit_cells=0,
+                multiscale=settings.get('ground_multiscale',False),
                 anchor_xyz=anchor.tolist() if anchor is not None else None,
                 fit_residual_limit_m=noise)
 
@@ -148,16 +260,21 @@ def estimate(points, centre, anchor, settings, voxel_size):
     cells = np.floor(points[:,:2]/res).astype(int)
     origin = cells.min(axis=0)
     x, y = (cells-origin).T
-    base = np.full((y.max()+1,x.max()+1),np.nan)
+    low = np.full((y.max()+1,x.max()+1),np.nan)
     # Outside returns can still be hazards, never a bridge around a gap.
     inside = np.linalg.norm(points[:,:2]-centre,axis=1) <= settings['preview_radius_m']
-    np.fmin.at(base, (y[inside],x[inside]), points[inside,2])
-    height, gx, gy = _planes(base, res, gradient, noise)
+    np.fmin.at(low, (y[inside],x[inside]), points[inside,2])
+    base = low
+    if info['multiscale']:
+        base = _lower_median(low, x[inside], y[inside], points[inside,2], min(voxel_size, .05))
+    yy, xx = np.indices(base.shape)
+    grid_xy = (origin + np.stack((xx,yy),axis=-1) + .5)*res
+    height, gx, gy, wide = _surface(base, grid_xy, centre, settings, voxel_size, info)
     rows, cols = np.nonzero(np.isfinite(height))
     info['fit_cells'] = len(rows)
     if not len(rows):
         return unknown()
-    xy = (origin + np.column_stack((cols,rows)) + .5)*res
+    xy = grid_xy[rows,cols]
     dx, dy = (anchor[:2]-xy).T
     predicted = height[rows,cols] + gx[rows,cols]*dx + gy[rows,cols]*dy
     distance = np.hypot(dx,dy)
@@ -166,7 +283,7 @@ def estimate(points, centre, anchor, settings, voxel_size):
         info['state'] = 'anchor_unconfirmed'
         return unknown()
     k = np.argmin(np.where(candidates, distance, np.inf))
-    labels = _components(base, height, jump, min(jump, 1.5*noise))
+    labels = _components(base, height, jump, min(jump, 1.5*noise), wide)
     connected = labels == labels[rows[k],cols[k]]
     if connected.sum() < 7:
         return unknown()
@@ -185,7 +302,7 @@ def estimate(points, centre, anchor, settings, voxel_size):
     # Keep a second return above a lower, supported one from lifting the floor.
     residual = points[:,2] - reference
     residual[supported] = np.maximum(residual[supported],
-                                     points[supported,2]-base[y[supported],x[supported]])
+                                     points[supported,2]-low[y[supported],x[supported]])
     info.update(state='connected', min_z_m=float(height[connected].min()),
                 max_z_m=float(height[connected].max()))
     k = np.argmin(np.where(usable,near,np.inf))

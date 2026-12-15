@@ -241,6 +241,10 @@ def main():
                 label.text+='\nGround %.1f%% | Low %d | Unresolved %d'%(
                     100*snap['ground_coverage_ratio'],snap['low_return_cells'],snap['unresolved_cells'])
                 label.text+=' | '+snap['ground_fit']['state']
+                fit=snap['ground_fit']
+                if 'refined_cells' in fit:
+                    label.text+='\n9x9 %d/%d | Fit %.1f ms | P95 %.1f ms'%(
+                        fit['refined_cells'],fit['refine_candidates'],fit['compute_ms'],fit['compute_p95_ms'])
             if snap['planned_distance_m'] is not None:
                 label.text+=' | Path end %.2f m'%snap['planned_distance_m']
             sweep=snap['sweep']

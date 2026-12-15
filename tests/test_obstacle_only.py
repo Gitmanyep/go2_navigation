@@ -6,7 +6,7 @@ import numpy as np
 from native.obstacle_plan import (ObstaclePreview, astar, route_diagnostics, start_zone_contains,
                                   reachable_direction_goal, _departure_eligible)
 from native.footprint_sweep import _overlap, initial_body_overlap, sweep_schedule
-from native.local_ground import _gradient
+from native.local_ground import _gradient, _huber_weights, _isolated_join
 ROOT=Path(__file__).resolve().parents[1]
 
 
@@ -80,6 +80,35 @@ class GroundParameterTests(unittest.TestCase):
     """Algebra and input validation only, without constructing a map."""
     def setUp(self):
         self.s=json.loads((ROOT/'config/native_obstacle_plan.json').read_text())
+
+    def test_multiscale_profile_and_limits(self):
+        self.assertTrue(ObstaclePreview(self.s).s['ground_multiscale'])
+        self.assertFalse(ObstaclePreview(dict(self.s,ground_multiscale=False)).s['ground_multiscale'])
+        for key, invalid in [('ground_multiscale',[1,'true']),
+                             ('ground_huber_delta_m',[True,0.,-.05,.051,float('nan')]),
+                             ('ground_refine_max_cells',[True,0,3.5,2049])]:
+            for value in invalid:
+                with self.assertRaisesRegex(ValueError,key):
+                    ObstaclePreview(dict(self.s,**{key:value}))
+
+    def test_huber_bounds_influence_for_either_sign(self):
+        delta=self.s['ground_huber_delta_m']
+        for residual in (0.,.025,-.05,.05,-.075,.10,-.20):
+            weight=_huber_weights(residual,delta)
+            self.assertGreater(weight,0.)
+            self.assertLessEqual(weight,1.)
+            self.assertAlmostEqual(abs(residual*weight),min(delta,abs(residual)))
+
+    def test_isolated_edge_requires_two_verified_sides_and_no_step(self):
+        # Observed opposing +/- 5 cm levels on flat ground; scalar policy only.
+        jump=.1*math.tan(math.radians(30))
+        for dz in (.10,-.10):
+            self.assertTrue(_isolated_join(dz,0.,jump,True,False))
+            self.assertFalse(_isolated_join(dz,0.,jump,False,False))
+            self.assertFalse(_isolated_join(dz,0.,jump,True,True))
+            self.assertFalse(_isolated_join(dz,.08,jump,True,False))
+            self.assertFalse(_isolated_join(dz,float('nan'),jump,True,False))
+        self.assertFalse(_isolated_join(.125,.03,jump,True,False))
 
     def test_auto_floor_is_only_for_unset_local_ground(self):
         self.assertEqual(ObstaclePreview(self.s).floor_source,'searching')

@@ -170,6 +170,14 @@ def settings_check(s):
         raise ValueError('invalid_setting:start_zone_radius_m')
     if s.setdefault('ground_model','local') not in ('local','fixed'):
         raise ValueError('invalid_setting:ground_model')
+    if type(s.setdefault('ground_multiscale', False)) is not bool:
+        raise ValueError('invalid_setting:ground_multiscale')
+    delta = s.setdefault('ground_huber_delta_m', .05)
+    if type(delta) not in (int,float) or not 0 < delta <= .05:
+        raise ValueError('invalid_setting:ground_huber_delta_m')
+    limit = s.setdefault('ground_refine_max_cells', 256)
+    if type(limit) is not int or not 1 <= limit <= 2048:
+        raise ValueError('invalid_setting:ground_refine_max_cells')
     angle = s.setdefault('ground_fit_max_slope_deg',30.)
     if type(angle) not in (int,float) or not 0 < angle <= 45:
         raise ValueError('invalid_setting:ground_fit_max_slope_deg')
@@ -232,6 +240,7 @@ class ObstaclePreview:
         self.last_error = None
         self.restart_required = False
         self.compute_samples = deque(maxlen=200)
+        self.fit_samples = deque(maxlen=100)
         self.reset_mono = -math.inf
         self._reset_evidence()
 
@@ -474,6 +483,9 @@ class ObstaclePreview:
                     a[near_area], self.area_centre, self.ground_anchor, self.s, self.current_voxel_size)
                 dz[near_area], supported[near_area] = local_dz, support
                 self.ground_fit['compute_ms'] = (time.monotonic()-started)*1000
+                self.fit_samples.append(self.ground_fit['compute_ms'])
+                self.ground_fit['compute_p95_ms'] = float(np.quantile(self.fit_samples,.95))
+                self.ground_fit['compute_samples'] = len(self.fit_samples)
                 self.ground_fit['unreferenced_voxels'] = int(np.isnan(dz[in_area]).sum())
             else:
                 dz = a[:,2] - self.floor_z
