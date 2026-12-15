@@ -1,0 +1,246 @@
+"""Explicit live worker. Only the paired launcher can supply a planner socket."""
+import argparse
+import fcntl
+import json
+import os
+from pathlib import Path
+import signal
+import socket
+import threading
+import time
+
+from manual_panel import real_client
+from plan_link import checked_twist
+from remote_handoff_preview import REMOTE_TOPIC, RemoteHandoff
+
+
+PLAN_WAIT_S = 1.
+# Only missing/late data can be waited out. An explicit stop, a blocked
+# sweep or an invalid goal cancels the pending gesture.
+WAITABLE = {'waiting_for_native_inputs', 'native_input_timeout',
+            'source_repeated_or_backlogged', 'voxel_odometry_time_mismatch'}
+
+
+def acquisition_state(packet, requested_at, now):
+    """One fixed window measured from release, independent of plan leases."""
+    if now >= requested_at + PLAN_WAIT_S:
+        return 'plan_wait_timeout'
+    if not packet or packet['started'] < requested_at:
+        return 'waiting_for_plan'
+    reason = packet['reason']
+    if reason in WAITABLE or (reason == 'ready' and packet['deadline'] <= now):
+        return 'waiting_for_plan'
+    if reason != 'ready':
+        return reason
+    return 'ready' if checked_twist(packet, now) is not None else 'invalid_plan'
+
+
+def release(client):
+    """Attempt all stop/release steps, including after a failed zero send."""
+    if not (client.armed or client.api_owned):
+        return
+    try:
+        if client.Move(0., 0., 0.) != 0:
+            raise RuntimeError('zero_velocity_failed')
+    finally:
+        if client.StopMove() != 0 or client.api_owned:
+            raise RuntimeError('stop_or_release_unconfirmed')
+
+
+class Handoff:
+    def __init__(self, client, link, shutdown):
+        self.client, self.link, self.shutdown = client, link, shutdown
+        self.gate = RemoteHandoff()
+        self.lock = threading.Lock()
+        self.wake = threading.Event()
+        self.packet = {}
+        self.next_send = 0.
+        self.last_status = None
+        self.cancel_reason = None
+        self.active_request = None
+
+    def observe(self, msg):
+        # Never wait for an SDK RPC in the DDS callback. A short press remains
+        # latched as a cancellation even if released between control cycles.
+        with self.lock:
+            was_requested = self.gate.tracking_requested
+            self.gate.observe_lowstate(msg, time.monotonic())
+            if was_requested != self.gate.tracking_requested:
+                self.cancel_reason = None if self.gate.tracking_requested else self.gate.reason
+                self.wake.set()
+
+    def request_time(self):
+        with self.lock:
+            self.gate.tick(time.monotonic())
+            if self.gate.tracking_requested and not self.shutdown():
+                return self.gate.requested_at
+            return None
+
+    def cancel(self, reason):
+        with self.lock:
+            self.gate.cancel(reason)
+        release(self.client)
+        # A gesture during a blocking release cannot re-arm the next cycle.
+        with self.lock:
+            self.gate.cancel(reason)
+        self.next_send = 0.
+        self.active_request = None
+
+    def receive(self):
+        # SOCK_SEQPACKET preserves boundaries. Never skip a stop between
+        # two valid packets, or let a backlog extend an expired lease.
+        while True:
+            try:
+                data = self.link.recv(4096)
+            except BlockingIOError:
+                return
+            if not data:
+                raise ConnectionError('planner_disconnected')
+            packet = json.loads(data)
+            if packet['started'] <= self.packet.get('started', -1):
+                raise ValueError('planner_replay')
+            self.packet = packet
+            if self.client.armed or self.client.api_owned:
+                if checked_twist(packet, time.monotonic()) is None:
+                    self.cancel(packet['reason'] if packet['reason'] != 'ready' else 'plan_expired')
+            else:
+                request = self.request_time()
+                if request is not None:
+                    state = acquisition_state(packet, request, time.monotonic())
+                    if state not in ('waiting_for_plan', 'ready'):
+                        self.cancel(state)
+
+    def permit_acquisition(self, request):
+        self.receive()
+        return (self.request_time() == request
+                and acquisition_state(self.packet, request, time.monotonic()) == 'ready')
+
+    def step(self):
+        self.receive()
+        request = self.request_time()
+        if request is None:
+            if self.client.armed or self.client.api_owned:
+                self.cancel(self.cancel_reason or 'remote_timeout')
+            return
+        acquiring = not self.client.armed
+        if acquiring:
+            state = acquisition_state(self.packet, request, time.monotonic())
+            if state == 'waiting_for_plan':
+                return
+            if state != 'ready':
+                self.cancel(state)
+                return
+            self.client.arm(permit=lambda: self.permit_acquisition(request))
+            # Mode queries and ownership transfer can take multiple cycles.
+            self.receive()
+            if self.request_time() != request:
+                if self.client.armed or self.client.api_owned:
+                    self.cancel('arming_cancelled')
+                return
+            state = acquisition_state(self.packet, request, time.monotonic())
+            if state not in ('waiting_for_plan', 'ready'):
+                self.cancel(state)
+                return
+            if not self.client.armed and not self.client.api_owned:
+                # A query outlasted its packet. Only wait before ownership.
+                return
+            if state != 'ready' or not self.client.armed:
+                self.cancel('arming_plan_lost')
+                return
+            self.active_request = request
+        elif self.active_request != request or self.client.needs_release():
+            self.cancel('authorization_lost')
+            return
+        if not self.client.api_owned:
+            raise RuntimeError('ownership_unconfirmed')
+        now = time.monotonic()
+        twist = checked_twist(self.packet, now)
+        if twist is None or self.request_time() != request:
+            self.cancel('authorization_lost')
+            return
+        if self.client.arm_deadline != self.packet['deadline']:
+            self.client.renew_plan(self.packet['deadline'])
+        if now < self.next_send:
+            return
+        if self.request_time() != request:
+            self.cancel('manual_input')
+            return
+        if acquiring and time.monotonic() >= request + PLAN_WAIT_S:
+            self.cancel('plan_wait_timeout')
+            return
+        if self.client.Move(*twist) != 0:
+            raise RuntimeError('planner_move_failed')
+        self.next_send = now + .05
+
+    def report(self):
+        with self.lock:
+            state = 'PLANNER' if self.client.armed else 'MANUAL'
+            reason = self.gate.reason
+            if not self.client.armed and self.gate.tracking_requested:
+                reason = 'waiting_for_plan'
+        plan = self.packet.get('reason', 'waiting_for_plan')
+        if plan == 'ready' and checked_twist(self.packet, time.monotonic()) is None:
+            plan = 'plan_expired'
+        status = (state, reason, plan)
+        if status != self.last_status:
+            self.last_status = status
+            print(json.dumps(dict(monotonic=time.monotonic(), owner=state, remote=reason,
+                                  plan=status[2])), flush=True)
+            self.link.send((' | '.join(status)).encode('utf-8'))
+
+    def run(self):
+        self.link.setblocking(False)
+        try:
+            while not self.shutdown():
+                self.wake.clear()
+                self.step()
+                self.report()
+                self.wake.wait(.01)
+        finally:
+            self.cancel('worker_exit')
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument('--planner-fd', type=int, required=True)
+    parser.add_argument('--launcher-pid', type=int, required=True)
+    parser.add_argument('--iface', required=True)
+    args = parser.parse_args()
+    finished = threading.Event()
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, lambda *_: finished.set())
+
+    def shutdown():
+        return finished.is_set() or os.getppid() != args.launcher_pid
+
+    with socket.socket(fileno=args.planner_fd) as link, Path(__file__).with_name('.manual_live.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        def log_sdk(event, **fields):
+            # Keep the per-command hot path free of synchronous log writes.
+            if event == 'sdk_result' and (fields['operation'] != 'Move' or fields['code'] != 0):
+                # Even a full log volume must not prevent API release.
+                try:
+                    print(json.dumps(dict(monotonic=time.monotonic(), operation=fields['operation'],
+                                          code=fields['code'])), flush=True)
+                except (ValueError, TypeError, OSError):
+                    pass
+
+        client, mode = real_client(args.iface, log_sdk)
+        if not client.avoidance_enabled:
+            raise RuntimeError('factory_avoidance_required')
+        from unitree_sdk2py.core.channel import ChannelSubscriber
+        from unitree_sdk2py.idl.unitree_go.msg.dds_ import LowState_
+        control = Handoff(client, link, shutdown)
+        remote = ChannelSubscriber(REMOTE_TOPIC, LowState_)
+        remote.Init(control.observe)
+        try:
+            print(json.dumps(dict(mode=mode, remote=REMOTE_TOPIC, hold_s=control.gate.hold_s,
+                                  plan_wait_s=PLAN_WAIT_S)), flush=True)
+            control.run()
+        finally:
+            remote.Close()
+            client.subscriber.Close()
+
+
+if __name__ == '__main__':
+    main()

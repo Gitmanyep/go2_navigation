@@ -45,7 +45,7 @@ def doctor():
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('mode', nargs='?', default='doctor', choices=(
-        'doctor', 'test', 'manual-preview', 'manual-live', 'monitor'))
+        'doctor', 'test', 'manual-preview', 'manual-live', 'monitor', 'remote-handoff-preview'))
     p.add_argument('--config', type=Path)
     p.add_argument('--log-root', type=Path, default=ROOT/'logs')
     a, extra = p.parse_known_args()
@@ -68,7 +68,7 @@ def main():
                 config=str(cfg_path), config_sha256=hashlib.sha256(cfg_bytes).hexdigest(),
                 host=platform.node(), architecture=platform.machine(), python=sys.executable, launcher_pid=os.getpid(),
                 robot_motion_backend_enabled=(a.mode == 'manual-live'))
-    if a.mode in ('manual-live','monitor'):
+    if a.mode in ('manual-live','monitor','remote-handoff-preview'):
         sdk = Path('/home/unitree/unitree_sdk2_python')
         meta['sdk_path'] = str(sdk)
         for key, args in [('sdk_commit', ['rev-parse', 'HEAD']), ('sdk_changes', ['status', '--porcelain'])]:
@@ -95,7 +95,7 @@ def main():
         commands = [[py, str(ROOT/'scripts/test_control.py')],
                     [py, '-m', 'unittest', 'discover', '-s', str(ROOT/'tests'), '-p', 'test*.py']]
     else:
-        if a.mode in ('manual-live','monitor'):
+        if a.mode in ('manual-live','monitor','remote-handoff-preview'):
             py = '/home/unitree/miniforge3/envs/rl/bin/python'
             env.pop('PYTHONNOUSERSITE', None)
             sdk = '/home/unitree/unitree_sdk2_python'
@@ -103,7 +103,9 @@ def main():
             env['PYTHONPATH'] = sdk
             env['CYCLONEDDS_HOME'] = '/home/unitree/cyclonedds/install'
             env['LD_LIBRARY_PATH'] = '/home/unitree/cyclonedds/install/lib'+(':'+env['LD_LIBRARY_PATH'] if env.get('LD_LIBRARY_PATH') else '')
-        if a.mode == 'monitor':
+        if a.mode == 'remote-handoff-preview':
+            commands = [[py,str(ROOT/'control/remote_handoff_preview.py'),*extra]]
+        elif a.mode == 'monitor':
             commands = [[py,str(ROOT/'control/telemetry_monitor.py'),
                          '--live','--output',str(run/'telemetry'),*extra]]
         elif a.mode in ('manual-preview', 'manual-live'):

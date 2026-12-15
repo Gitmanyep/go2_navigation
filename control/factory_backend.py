@@ -44,7 +44,7 @@ class StateFeedback:
 
 
 class FactoryVelocityClient:
-    """An operator arms one short pulse; stopping also returns API ownership.
+    """Explicit operator ownership for manual pulses or leased planner updates.
 
     A Move return value is a transport result, never an execution acknowledgement.
     Sport StopMove and release replies are preserved independently; either failure
@@ -76,7 +76,7 @@ class FactoryVelocityClient:
         if code != 0:
             raise RuntimeError('避障零速度发送失败：%r' % code)
 
-    def arm(self):
+    def arm(self, permit=None):
         if self.armed or self.api_owned:
             raise RuntimeError('已有接管，先停止并交还')
         self.feedback.require_test_height()
@@ -87,8 +87,13 @@ class FactoryVelocityClient:
         if code != 0 or type(enabled) is not bool or enabled != self.avoidance_enabled:
             raise RuntimeError('原厂避障状态已改变或查询失败，请重新打开面板')
         if self.avoidance_enabled:
+            # Mode and switch queries may have blocked while the operator cancelled.
+            if permit is not None and not permit():
+                return
             # Do not acquire a channel that might still retain an old nonzero request.
             self._require_zero()
+            if permit is not None and not permit():
+                return
             self.api_owned = True  # A failed/uncertain RPC still requires a release attempt.
             try:
                 code = self._result('UseRemoteCommandFromApi(true)', self.avoidance.UseRemoteCommandFromApi(True))
@@ -113,6 +118,14 @@ class FactoryVelocityClient:
 
     def needs_release(self):
         return self.armed and self.clock() >= self.arm_deadline
+
+    def renew_plan(self, deadline):
+        """Only renew an unexpired, actively owned avoidance session."""
+        now = self.clock()
+        if (not self.armed or not self.api_owned or now >= self.arm_deadline
+                or not now < deadline <= now + .35):
+            raise RuntimeError('planner_lease_expired')
+        self.arm_deadline = deadline
 
     def Move(self, vx, vy, vyaw):
         values = (float(vx), float(vy), float(vyaw))

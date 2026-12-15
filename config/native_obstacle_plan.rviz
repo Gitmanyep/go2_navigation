@@ -23,7 +23,7 @@ Visualization Manager:
     Topic: /go2/native/pose
     Shape: Axes
   - Class: rviz/Marker
-    Name: 'Flat test area: BLUE ASSUMED, RED COLLISION'
+    Name: 'Ground preview: BLUE ASSUMED, RED COLLISION'
     Enabled: true
     Marker Topic: /go2/obstacle_preview/map
   - Class: rviz/Marker
@@ -46,6 +46,11 @@ Visualization Manager:
     Name: Provisional body footprint - operator safe start
     Enabled: true
     Marker Topic: /go2/obstacle_preview/footprint
+  - Class: rviz/MarkerArray
+    Name: 'Turn sweep: blue start circle, swept area, first block'
+    Enabled: true
+    Marker Topic: /go2/obstacle_preview/sweep
+    Queue Size: 1
   Views:
     Current:
       Class: rviz/ThirdPersonFollower

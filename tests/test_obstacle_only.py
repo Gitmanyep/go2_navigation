@@ -1,10 +1,139 @@
-import copy
 import json
+import math
 from pathlib import Path
 import unittest
 import numpy as np
-from native.obstacle_plan import ObstaclePreview, astar, route_diagnostics, reachable_direction_goal
+from native.obstacle_plan import (ObstaclePreview, astar, route_diagnostics, start_zone_contains,
+                                  reachable_direction_goal, _departure_eligible)
+from native.footprint_sweep import _overlap, initial_body_overlap, sweep_schedule
+from native.local_ground import _gradient
 ROOT=Path(__file__).resolve().parents[1]
+
+
+class DeparturePolicyTests(unittest.TestCase):
+    """Scalar rules and configuration only. No generated maps or clouds."""
+    def test_start_zone_bounds_and_disable(self):
+        s=json.loads((ROOT/'config/native_obstacle_plan.json').read_text())
+        self.assertEqual(ObstaclePreview(s).start_zone_radius, .8)
+        self.assertEqual(ObstaclePreview(dict(s,start_assumed_safe=False)).start_zone_radius, 0.)
+        self.assertIsNone(ObstaclePreview(dict(s,floor_z_m=0.)).start_zone_centre)
+        for bad in (-.1,True,.81,float('nan'),float('inf')):
+            with self.assertRaisesRegex(ValueError,'start_zone_radius_m'):
+                ObstaclePreview(dict(s,start_zone_radius_m=bad))
+
+    def test_whole_cell_required_and_previous_block_inside(self):
+        # Onboard 20261215_132754, selected robot centre and first blocked cell.
+        x,y=.19071269035339355,-1.6281732320785522
+        self.assertTrue(start_zone_contains(.05-x,-1.85-y,.1,.8))
+        self.assertFalse(start_zone_contains(.75,0.,.1,.8))
+        self.assertFalse(start_zone_contains(-.55,-.55,.1,.8))
+        self.assertFalse(start_zone_contains(0.,0.,.1,0.))
+
+    def test_only_declared_interior_clearance_is_eligible(self):
+        self.assertTrue(_departure_eligible(50, True, True, 2., .7))
+        for value in (-1, 0, 100):
+            self.assertFalse(_departure_eligible(value, True, True, 2., .7))
+        self.assertFalse(_departure_eligible(50, False, True, 2., .7))
+        self.assertFalse(_departure_eligible(50, True, False, 2., .7))
+        self.assertFalse(_departure_eligible(50, True, True, .7, .7))
+
+    def test_start_declaration_requires_boolean(self):
+        settings=json.loads((ROOT/'config/native_obstacle_plan.json').read_text())
+        self.assertIs(ObstaclePreview(settings).s['start_assumed_safe'], True)
+        ObstaclePreview(dict(settings,start_assumed_safe=False))
+        for value in ('false',1,None):
+            with self.assertRaisesRegex(ValueError,'start_assumed_safe'):
+                ObstaclePreview(dict(settings,start_assumed_safe=value))
+
+
+class GroundParameterTests(unittest.TestCase):
+    """Algebra and input validation only, without constructing a map."""
+    def setUp(self):
+        self.s=json.loads((ROOT/'config/native_obstacle_plan.json').read_text())
+
+    def test_ground_profile(self):
+        self.assertEqual(ObstaclePreview(self.s).s['ground_model'],'local')
+        ObstaclePreview(dict(self.s,ground_model='fixed'))
+        for value in (0,-1,True,46,float('nan'),float('inf')):
+            with self.assertRaisesRegex(ValueError,'ground_fit_max_slope_deg'):
+                ObstaclePreview(dict(self.s,ground_fit_max_slope_deg=value))
+        with self.assertRaisesRegex(ValueError,'ground_model'):
+            ObstaclePreview(dict(self.s,ground_model='invalid'))
+
+    def test_gradient_sign_and_rank(self):
+        # Normal equations with nonzero cross covariance, in both directions.
+        for a,b in ((.03,-.02),(-.03,.02),(0.,0.)):
+            gx,gy,valid=_gradient(8,2.,3.,.5,2*a+.5*b,.5*a+3*b)
+            self.assertTrue(valid)
+            self.assertAlmostEqual(gx,a)
+            self.assertAlmostEqual(gy,b)
+        self.assertFalse(_gradient(5,1.,1.,0.,0.,0.)[2])
+        self.assertFalse(_gradient(10,1.,1.,1.,0.,0.)[2])
+
+    def test_anchor_requires_valid_coordinates(self):
+        engine=ObstaclePreview(self.s)
+        with self.assertRaises(ValueError):
+            engine.set_floor(float('nan'),'odom')
+        with self.assertRaises(ValueError):
+            engine.set_floor(0.,'odom',[float('inf'),0.])
+        self.assertIsNone(engine.ground_anchor)
+
+
+class SweepParameterTests(unittest.TestCase):
+    """Configuration and analytic bounds only. No point clouds or maps."""
+    def setUp(self):
+        self.s=json.loads((ROOT/'config/native_obstacle_plan.json').read_text())
+        self.radius=math.hypot(self.s['robot_length_m'],self.s['robot_width_m'])/2
+
+    def test_rectangle_requires_bounded_positive_horizon(self):
+        self.assertEqual(self.s['footprint_shape'],'rectangle')
+        ObstaclePreview(self.s)
+        for bad in (0, -1, True, float('nan'), float('inf'), 6):
+            with self.assertRaisesRegex(ValueError,'sweep_horizon_s'):
+                ObstaclePreview(dict(self.s,sweep_horizon_s=bad))
+
+    def test_initial_body_includes_recorded_edge_contact(self):
+        # Onboard first_block at source_stamp 1797306890.7031176, t=0.
+        dx = .95 - 1.1454263925552368
+        dy = -1.95 - (-1.8165347576141357)
+        yaw = -1.0224036862424417
+        lateral = dy*math.cos(yaw) - dx*math.sin(yaw)
+        self.assertGreater(abs(lateral), self.s['robot_width_m']/2)
+        self.assertTrue(initial_body_overlap(self.s, dx, dy, yaw))
+
+    def test_initial_body_excludes_motion_padding(self):
+        edge = (self.s['robot_width_m'] + self.s['grid_resolution_m'])/2
+        self.assertTrue(initial_body_overlap(self.s, 0., edge, 0.))
+        self.assertFalse(initial_body_overlap(self.s, 0., np.nextafter(edge, math.inf), 0.))
+
+    def test_full_rotation_and_corner_motion_bounds(self):
+        cfg=self.s
+        v,w=cfg['candidate_max_speed_mps'],cfg['candidate_max_yaw_rps']
+        for speed,rate in ((0,w),(0,-w),(v,w),(v,-w),(v,0)):
+            angle=math.copysign(math.pi,rate)
+            duration,n,pad=sweep_schedule(speed,rate,angle,cfg['sweep_horizon_s'],
+                                          self.radius,cfg['grid_resolution_m'])
+            if speed==0:
+                self.assertAlmostEqual(rate*duration,angle)
+            else:
+                self.assertEqual(duration,cfg['sweep_horizon_s'])
+            self.assertLessEqual(abs(rate)*duration/n,math.radians(5)+1e-12)
+            self.assertAlmostEqual(2*pad*n,(speed+self.radius*abs(rate))*duration)
+            self.assertLessEqual(pad,cfg['grid_resolution_m']/4+1e-12)
+            self.assertLessEqual(n,256)
+
+    def test_rotated_rectangle_extrema(self):
+        # Analytic cross-section: the corner is farther from the centre
+        # than either face. Use zero cell width to isolate this identity.
+        a,b=self.s['robot_length_m']/2,self.s['robot_width_m']/2
+        c,s=a/self.radius,b/self.radius
+        r=self.radius-1e-9
+        self.assertFalse(_overlap(r,0.,1.,0.,a,b,0.,0.))
+        self.assertFalse(_overlap(r,0.,0.,1.,a,b,0.,0.))
+        self.assertTrue(_overlap(r,0.,c,s,a,b,0.,0.))
+        self.assertTrue(_overlap(r,0.,c,-s,a,b,0.,0.))
+        self.assertFalse(_overlap(self.radius+1e-9,0.,c,s,a,b,0.,0.))
+        self.assertTrue(_overlap(a+.01,0.,1.,0.,a,b,0.,.01))
 
 
 class ObstacleOnlyTests(unittest.TestCase):
@@ -12,7 +141,7 @@ class ObstacleOnlyTests(unittest.TestCase):
         self.s=json.loads((ROOT/'config/native_obstacle_plan.json').read_text())
         self.s['floor_z_m']=0.
         self.s.update(footprint_shape='circle',start_assumed_safe=False,use_latest_voxel_snapshot=False,reset_map_on_pose_change=False)
-        self.s['floor_exclusion_m']=.08
+        self.s.update(floor_exclusion_m=.08,ground_tolerance_m=.05)
         self.s['preview_assumed_self_radius_m']=0.
         self.s['planning_budget_s']=.3
         self.e=ObstaclePreview(self.s)
@@ -25,65 +154,80 @@ class ObstacleOnlyTests(unittest.TestCase):
         self.e.set_goal([2.5,0.],'odom')
         return self.e.snapshot(10.)
 
-    def test_empty_voxels_can_preview_only_under_explicit_flat_assumption(self):
+    @staticmethod
+    def floor():
+        # Shared floor from the corridor test. Both snapshot modes require support.
+        return [[x,y,0.] for x in np.arange(-3,3,.05) for y in np.arange(-3,3,.05)]
+
+    def test_empty_voxels_never_supply_ground_even_in_accumulation_mode(self):
         s=self.ready()
-        self.assertTrue(s['valid']);self.assertGreater(len(s['path']),10)
+        self.assertTrue(s['valid']);self.assertFalse(s['path'])
+        self.assertEqual(s['ground_observed_cells'],0)
+        self.assertTrue((s['grid']==-1).all())
         self.assertFalse(s['free_space_verified']);self.assertFalse(s['terrain_analysis_enabled'])
         self.assertFalse(s['traversability_suitable_for_control'])
         self.assertEqual(s['motion_commands_sent'],0)
-        self.assertTrue(all(abs(p[2]-(self.s['voxel_size_m']*.5+.04))<1e-8 for p in s['path']))
 
     def test_box_forces_detour_with_body_clearance(self):
         box=np.array([[x,y,.4] for x in np.arange(.9,1.21,.1) for y in np.arange(-.2,.21,.1)])
-        s=self.ready(box)
+        s=self.ready(self.floor()+box.tolist())
         self.assertEqual(s['reason'],'obstacle_only_path_preview')
+        self.assertGreater(s['ground_obstacle_overlap_cells'],0)
         path=np.asarray(s['path'])
         self.assertGreater(np.max(abs(path[:,1])),.7)
         distances=np.linalg.norm(path[:,:2,None]-box[:,:2].T[None,:,:],axis=1)
         self.assertGreater(distances.min(),self.s['robot_radius_m']+self.s['collision_margin_m'])
 
     def test_floor_and_high_ceiling_are_not_projected_as_body_obstacles(self):
-        floor=np.array([[x,y,0.] for x in np.arange(-2.,3.,.1) for y in np.arange(-2.,2.,.1)])
+        floor=np.asarray(self.floor())
         roof=floor+np.array([0,0,2.])
+        roof_only=self.ready(roof)
+        self.assertEqual(roof_only['ground_observed_cells'],0)
+        self.assertFalse(roof_only['path'])
+        self.setUp()
         s=self.ready(np.r_[floor,roof])
         self.assertGreater(len(s['path']),10)
-        self.assertEqual(self.e.filtered_floor_points,len(floor))
+        self.assertTrue(all(abs(p[2]-(self.s['voxel_size_m']*.5+.04))<1e-8 for p in s['path']))
+        self.assertEqual(self.e.ground_points,len(floor))
         self.assertEqual(self.e.out_of_envelope_points,len(roof))
         self.assertEqual(s['obstacle_cells'],0)
 
     def test_branch_in_envelope_blocks_direct_route(self):
-        s=self.ready([[1.,0.,.65]])
+        s=self.ready(self.floor()+[[1.,0.,.65]])
         self.assertGreater(max(abs(p[1]) for p in s['path']),.5)
 
     def test_narrow_passage_and_goal_in_box_are_rejected(self):
-        walls=[[x,y,.4] for x in np.arange(-2.,3.,.1) for y in (-.4,.4)]
+        walls=self.floor()+[[x,y,.4] for x in np.arange(-2.,3.,.1) for y in (-.4,.4)]
         s=self.ready(walls);self.assertEqual(s['path'],[])
         self.assertIn('start_in_collision',s['reason'])
-        self.setUp();s=self.ready([[2.5,0.,.4]])
+        self.setUp();s=self.ready(self.floor()+[[2.5,0.,.4]])
         self.assertEqual(s['path'],[]);self.assertIn('goal_in_collision',s['reason'])
 
     def test_outside_declared_area_is_not_assumed_usable(self):
-        self.ready();self.e.set_goal([7.,0.],'odom');s=self.e.snapshot(10.)
+        self.ready(self.floor());self.e.set_goal([7.,0.],'odom');s=self.e.snapshot(10.)
         self.assertFalse(s['path']);self.assertTrue((s['grid']<0).any())
 
     def test_input_timeout_clears_path_and_candidate_and_recovers(self):
-        self.ready();s=self.e.snapshot(11.1)
+        self.ready(self.floor());s=self.e.snapshot(11.1)
         self.assertFalse(s['valid']);self.assertEqual(s['path'],[])
         self.assertEqual(s['candidate'],[0.,0.]);self.assertTrue((s['grid']==-1).all())
-        self.pose(1001.2,11.2);self.cloud(stamp=1001.2,mono=11.2)
+        self.pose(1001.2,11.2);self.cloud(self.floor(),stamp=1001.2,mono=11.2)
         self.assertTrue(self.e.snapshot(11.2)['path'])
 
     def test_absent_voxels_do_not_erase_obstacle_evidence(self):
-        self.ready([[1.,0.,.4]]);count=len(self.e.obstacles)
-        self.pose(1000.1,10.1);self.cloud(stamp=1000.1,mono=10.1)
+        self.ready(self.floor()+[[1.,0.,.4]]);count=len(self.e.obstacles)
+        self.assertGreater(count,0)
+        self.pose(1000.1,10.1);self.cloud(self.floor(),stamp=1000.1,mono=10.1)
         self.assertEqual(len(self.e.obstacles),count)
         self.assertGreater(max(abs(p[1]) for p in self.e.snapshot(10.1)['path']),.5)
 
     def test_new_floor_reset_requires_new_cloud_before_any_route(self):
-        self.ready([[1.,0.,.4]])
-        self.e.set_floor(0.,'odom');self.e.set_goal([2.5,0.],'odom')
+        self.ready(self.floor()+[[1.,0.,.4]])
+        self.e.set_floor(0.,'odom',mono=10.05);self.e.set_goal([2.5,0.],'odom')
+        self.assertFalse(self.cloud(stamp=1000.01,mono=10.01))
         self.assertFalse(self.e.snapshot(10.)['valid'])
-        self.pose(1000.1,10.1);self.cloud(stamp=1000.1,mono=10.1)
+        self.assertFalse(self.e.hazard_stamps)
+        self.pose(1000.1,10.1);self.cloud(self.floor(),stamp=1000.1,mono=10.1)
         self.assertTrue(self.e.snapshot(10.1)['path'])
         self.assertEqual(self.e.snapshot(10.1)['obstacle_cells'],0)
 
@@ -104,13 +248,16 @@ class ObstacleOnlyTests(unittest.TestCase):
         self.s['floor_z_m']=None;self.e=ObstaclePreview(self.s)
         self.pose();self.assertFalse(self.cloud([[1.,0.,.4]]))
         self.assertEqual(self.e.snapshot(10.)['reason'],'click_floor_to_declare_flat_test_area')
-        self.e.set_floor(0.,'odom');self.pose(1000.1,10.1);self.cloud([[1.,0.,.4]],1000.1,10.1)
+        self.e.set_floor(0.,'odom');self.pose(1000.1,10.1);self.cloud(self.floor()+[[1.,0.,.4]],1000.1,10.1)
         self.e.set_goal([2.5,0.],'odom')
         self.assertTrue(self.e.snapshot(10.1)['path'])
 
     def test_direction_transform_and_focus_clear_expiry(self):
-        self.ready();self.e.set_direction([0.,1.,0.],10.)
-        s=self.e.snapshot(10.);self.assertAlmostEqual(s['goal'][1],self.s['goal_distance_m'])
+        self.ready(self.floor());self.e.set_direction([0.,1.,0.],10.)
+        s=self.e.snapshot(10.);self.assertAlmostEqual(s['desired_goal'][1],self.s['goal_distance_m'])
+        self.assertEqual(s['requested_goal_evidence'],'unknown')
+        self.assertEqual(s['goal_selection'],'reachable_local')
+        self.assertLess(s['planned_distance_m'],self.s['goal_distance_m'])
         self.assertEqual(self.e.snapshot(10.6)['candidate'],[0.,0.])
         self.e.set_direction([0,0,0],10.2);self.assertIsNone(self.e.direction)
         with self.assertRaises(ValueError):self.e.set_direction([1,0,1],10.2)
@@ -123,7 +270,7 @@ class ObstacleOnlyTests(unittest.TestCase):
         self.assertEqual(self.e.voxel_size,.2)
 
     def test_obstacle_and_clearance_are_distinguished(self):
-        snap=self.ready([[1.,0.,.4]])
+        snap=self.ready(self.floor()+[[1.,0.,.4]])
         self.assertGreater((snap['grid']==100).sum(),0)
         self.assertGreater((snap['grid']==50).sum(),0)
         self.assertTrue(snap['path'])
@@ -135,35 +282,65 @@ class ObstacleOnlyTests(unittest.TestCase):
 
     def test_first_verified_voxel_size_overrides_conservative_fallback(self):
         self.pose()
-        self.assertTrue(self.cloud([[0.3,0.,.025]],size=.05))
+        sample=[[0.3,0.,.025]]
+        self.assertTrue(self.cloud(sample,size=.05))
         self.assertEqual(self.e.voxel_size,.05)
         self.assertEqual(len(self.e.obstacles),0)
+        self.assertFalse(self.e.ground)
+        self.assertEqual(self.e.ground_fit['state'],'insufficient_support')
+        # Only the explicit fixed-height profile accepts a solitary return.
+        self.s.update(ground_model='fixed')
+        self.e=ObstaclePreview(self.s)
+        self.pose();self.cloud(sample,size=.05)
+        self.assertEqual(len(self.e.ground),1)
         self.pose(1000.1,10.1)
         self.assertTrue(self.cloud([[1.,0.,.4]],1000.1,10.1,size=.05))
         self.assertGreater(len(self.e.obstacles),0)
+        self.assertFalse(self.e.ground)
+
+        # The same return outside a narrower ground band must be withheld.
+        self.s.update(ground_tolerance_m=.01, start_assumed_safe=True, use_latest_voxel_snapshot=True)
+        self.e=ObstaclePreview(self.s)
+        self.pose();self.cloud(sample,size=.05)
+        snap=self.e.snapshot(10.)
+        self.assertEqual(snap['ground_observed_cells'],0)
+        self.assertEqual(snap['low_return_cells'],1)
+        self.assertEqual(snap['assumed_start_cells'],0)
 
     def test_assumed_self_mask_is_explicit_and_does_not_authorize_control(self):
         self.s['preview_assumed_self_radius_m']=.5
+        self.s['ground_model']='fixed'
         self.e=ObstaclePreview(self.s)
-        s=self.ready([[.34,0.,.4],[1.1,0.,.4]])
+        s=self.ready(self.floor()+[[.34,0.,.4],[1.1,0.,.4]])
         self.assertEqual(s['assumed_self_mask_radius_m'],.5)
         self.assertFalse(s['traversability_suitable_for_control'])
         self.assertEqual(len(self.e.obstacles),1)
-        self.assertGreater(max(abs(p[1]) for p in s['path']),.5)
+        self.assertFalse(s['path'])
+        self.assertEqual(s['route_diagnostic']['start_type'],'unknown')
 
     def test_rectangle_current_snapshot_and_manual_start(self):
+        self.s['ground_model']='fixed'
         self.s.update(footprint_shape='rectangle',start_assumed_safe=True,use_latest_voxel_snapshot=True,reset_map_on_pose_change=True)
         self.e=ObstaclePreview(self.s)
         self.pose();self.cloud([[0,0,.4],[1,0,.4]])
         snap=self.e.snapshot(10.)
         start=np.floor((np.array([0,0])-snap['origin'])/snap['resolution']).astype(int)
-        self.assertEqual(snap['grid'][start[1],start[0]],0)
+        self.assertEqual(snap['grid'][start[1],start[0]],100)
+        self.assertEqual(snap['ground_observed_cells'],0)
+        self.assertFalse(snap['assumed_start'][start[1],start[0]])
         self.assertTrue(snap['start_assumed_safe']);self.assertFalse(snap['traversability_suitable_for_control'])
         self.pose(1000.1,10.1);self.cloud([[0,0,0],[1,0,0]],1000.1,10.1)
         self.assertEqual(len(self.e.obstacles),0)
-        self.assertTrue((self.e.snapshot(10.1)['grid']==-1).any())
+        changed=self.e.snapshot(10.1)
+        self.assertEqual(changed['unresolved_cells'],2)
+        self.assertAlmostEqual(changed['oldest_unresolved_snapshot_gap_s'],.1)
+        self.assertEqual(changed['ground_observed_cells'],2)
+        self.assertTrue(changed['uncertain'][start[1],start[0]])
+        self.assertEqual(changed['grid'][start[1],start[0]],-1)
         self.assertTrue(self.pose(1000.2,10.2,(.3,0,.3)))
         self.assertFalse(self.e.snapshot(10.2)['valid'])
+        self.assertFalse(self.e.hazard_stamps)
+        self.assertFalse(self.e.ground)
 
     def test_rectangle_fits_corridor_and_rotates_with_body(self):
         for rotated in (False,True):
@@ -172,7 +349,7 @@ class ObstacleOnlyTests(unittest.TestCase):
             self.e=ObstaclePreview(self.s)
             q=[0,0,2**-.5,2**-.5] if rotated else [0,0,0,1]
             self.e.pose_input(1000,[0,0,.3],q,'odom','base_link',10)
-            floor=[[x,y,0.] for x in np.arange(-3,3,.05) for y in np.arange(-3,3,.05)]
+            floor=self.floor()
             walls=[[x,y,.4] for x in np.arange(-3,3,.05) for y in (-.55,.55)]
             if rotated:walls=[[y,x,z] for x,y,z in walls]
             self.e.cloud_input(1000,np.asarray(floor+walls),'odom',10,.05)
@@ -189,12 +366,18 @@ class ObstacleOnlyTests(unittest.TestCase):
             self.assertEqual(d[name]['route_exists'],value!=100)
 
     def test_operator_safe_start_covers_unknown_under_body_only(self):
-        self.s.update(footprint_shape='rectangle',start_assumed_safe=True,use_latest_voxel_snapshot=True)
+        self.s.update(footprint_shape='rectangle',start_assumed_safe=True,start_zone_radius_m=0.,use_latest_voxel_snapshot=True)
         self.e=ObstaclePreview(self.s);self.pose();self.cloud([])
         snap=self.e.snapshot(10.)
         yy,xx=np.indices(snap['grid'].shape);xy=snap['origin']+np.stack((xx+.5,yy+.5),axis=-1)*snap['resolution']
-        body=(abs(xy[:,:,0])<=.335)&(abs(xy[:,:,1])<=.18)
+        half_cell=snap['resolution']/2
+        body=(abs(xy[:,:,0])<=.335+half_cell)&(abs(xy[:,:,1])<=.18+half_cell)
+        np.testing.assert_array_equal(snap['assumed_start'], body)
         self.assertTrue((snap['grid'][body]==0).all())
+        self.assertEqual(snap['ground_observed_cells'],0)
+        self.assertEqual(snap['assumed_start_cells'],int(body.sum()))
+        self.e.set_goal([0.,0.],'odom')
+        self.assertEqual(self.e.snapshot(10.)['reason'],'goal_ground_unobserved')
         self.assertEqual(snap['grid'][40,48],-1)
 
     def test_four_metre_direction_horizon_all_eight_directions(self):
@@ -214,6 +397,13 @@ class ObstacleOnlyTests(unittest.TestCase):
             snap=e.snapshot(10)
             self.assertAlmostEqual(np.linalg.norm(snap['goal']),4.)
             self.assertTrue(snap['path'],snap['reason'])
+            self.assertEqual(snap['sweep']['state'],'clear')
+            self.assertIsNone(snap['sweep']['first_block'])
+            self.assertEqual(snap['candidate'],snap['sweep']['requested_candidate'])
+            self.assertTrue(snap['sweep_visual']['outlines'])
+            expired=e.snapshot(11.1)
+            self.assertIsNone(expired['sweep_visual'])
+            self.assertEqual(expired['candidate'],[0.,0.])
             self.assertLessEqual(abs(snap['candidate'][0]),.8)
             self.assertLessEqual(abs(snap['candidate'][1]),2.)
             self.assertEqual(snap['motion_commands_sent'],0)

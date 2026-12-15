@@ -1,7 +1,8 @@
-"""ROS-only obstacle route PREVIEW: no SDK, cmd_vel or actuator publisher."""
+"""ROS planner. A paired live worker can receive checked plans via a private fd."""
 import argparse
 from collections import deque
 import json
+import socket
 from pathlib import Path
 import sys
 import threading
@@ -9,38 +10,67 @@ import time
 import numpy as np
 ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT))
-from native.obstacle_plan import ObstaclePreview
-from perception.ros_messages import pointcloud_xyz
+from native.marker_worker import MarkerWorker, PLAN_VISUAL_FIELDS
+
+CHECK_PERIOD = .1
+MIN_CHECK_PERIOD = .05
+
+
+def remaining_ms(deadline, now):
+    return round((deadline-now)*1000, 2) if np.isfinite(deadline) else None
+
+
+def check_delay(start, now, latest, events):
+    """Wake early on a new map or command, never run a backlog of old ticks."""
+    urgent=events or 'cloud' in latest or 'direction' in latest
+    return max(0.,start+(MIN_CHECK_PERIOD if urgent else CHECK_PERIOD)-now)
 
 
 def main():
     import rospy
+    from native.obstacle_plan import ObstaclePreview
+    from perception.ros_messages import pointcloud_xyz
     from sensor_msgs.msg import PointCloud2
     from nav_msgs.msg import Odometry, Path as NavPath
     from geometry_msgs.msg import PoseStamped, PointStamped, Point, TwistStamped
     from visualization_msgs.msg import Marker
-    from std_msgs.msg import String, Header, ColorRGBA
+    from std_msgs.msg import String, Header
     p=argparse.ArgumentParser()
+    p.add_argument('--handoff-fd', type=int)
     p.add_argument('--output',type=Path,required=True)
     p.add_argument('--settings',type=Path,default=ROOT/'config/native_obstacle_plan.json')
     a=p.parse_args(rospy.myargv()[1:])
-    settings=json.loads(a.settings.read_text());engine=ObstaclePreview(settings)
+    settings=json.loads(a.settings.read_text())
+    link=None
+    if a.handoff_fd is not None:
+        from control.plan_link import live_settings, plan_packet
+        link=socket.socket(fileno=a.handoff_fd)
+        link.setblocking(False)
+        settings=live_settings(settings)
+    control_status='LIVE | WAITING FOR HANDOFF' if link else 'NO CONTROL'
+    engine=ObstaclePreview(settings, latch_direction_goal=link is not None)
     rospy.init_node('go2_obstacle_only_path_preview')
     prefix='/go2/obstacle_preview/'
     pubs={k:rospy.Publisher(prefix+k,cls,queue_size=1) for k,cls in [
-        ('path',NavPath),('candidate_velocity',TwistStamped),('map',Marker),('label',Marker),('goal',Marker),('footprint',Marker),('status',String)]}
-    lock=threading.Lock();latest={};events=deque(maxlen=20);metadata={};drops={}
+        ('path',NavPath),('candidate_velocity',TwistStamped),('label',Marker),('goal',Marker),
+        ('footprint',Marker),('status',String)]}
+
+    visuals=MarkerWorker('plan')
+    wake=threading.Condition();latest={};events=deque(maxlen=20);metadata={};drops={}
     a.output.mkdir(parents=True,exist_ok=True)
     (a.output/'obstacle_settings.json').write_text(json.dumps(settings,indent=2)+'\n')
     log=(a.output/'obstacle_status.jsonl').open('w',buffering=1)
     inputs=(a.output/'obstacle_inputs.jsonl').open('w',buffering=1)
+    timings=(a.output/'plan_timing.jsonl').open('w',buffering=1)
     def submit(kind,msg):
         item=(kind,msg,time.monotonic())
-        with lock:
+        with wake:
             if kind in ('odom','cloud','metadata','direction'):
                 if kind in latest:drops[kind]=drops.get(kind,0)+1
                 latest[kind]=item
             else:events.append(item)
+            if kind in ('cloud','floor','goal','direction'):
+                wake.notify()
     subs=[
         rospy.Subscriber(settings['topics']['cloud'],PointCloud2,lambda m:submit('cloud',m),queue_size=1,buff_size=2**24),
         rospy.Subscriber('/go2/native/odom',Odometry,lambda m:submit('odom',m),queue_size=1),
@@ -52,10 +82,13 @@ def main():
     def input_one(item):
         nonlocal last_input_error,metadata
         kind,m,mono=item
+        error=None
         try:
             if kind=='odom':
                 pp,q=m.pose.pose.position,m.pose.pose.orientation
-                engine.pose_input(m.header.stamp.to_sec(),[pp.x,pp.y,pp.z],[q.x,q.y,q.z,q.w],m.header.frame_id,m.child_frame_id,mono)
+                if not engine.pose_input(m.header.stamp.to_sec(),[pp.x,pp.y,pp.z],
+                                         [q.x,q.y,q.z,q.w],m.header.frame_id,m.child_frame_id,mono):
+                    raise ValueError(engine.last_error)
             elif kind=='cloud':
                 if len(m.data)>32000000:raise ValueError('oversized_voxel_message')
                 info=metadata.get('details',{}).get('voxel_decoded',{})
@@ -64,7 +97,7 @@ def main():
             elif kind=='metadata':
                 if len(m.data)<100000:metadata=json.loads(m.data)
             elif kind=='floor':
-                engine.set_floor(m.point.z,m.header.frame_id,[m.point.x,m.point.y])
+                engine.set_floor(m.point.z,m.header.frame_id,[m.point.x,m.point.y],mono=mono)
             elif kind=='goal':
                 engine.set_goal([m.pose.position.x,m.pose.position.y],m.header.frame_id)
             elif kind=='direction':
@@ -79,31 +112,82 @@ def main():
                 if len(direction_seq)>100:raise ValueError('too_many_direction_sessions')
                 direction_seq[key]=seq
                 engine.set_direction(d['vector'] if d.get('valid') else [0,0,0],mono-max(0.,age))
-            last_input_error=None
         except (ValueError,KeyError,TypeError) as exc:
-            last_input_error=kind+':'+str(exc)
+            error=last_input_error=kind+':'+str(exc)
             if kind=='cloud':engine.voxel_clock.invalidate(last_input_error)
             if kind=='odom':engine.pose_clock.invalidate(last_input_error)
             if kind=='goal' or (kind=='direction' and engine.direction is not None):
                 engine.goal=engine.direction=None
         if kind in ('floor','goal','direction'):
-            inputs.write(json.dumps(dict(kind=kind,mono=mono,error=last_input_error,floor_z=engine.floor_z,
+            inputs.write(json.dumps(dict(kind=kind,mono=mono,error=error,floor_z=engine.floor_z,
                 area_centre=engine.area_centre.tolist() if engine.area_centre is not None else None,
                 goal=engine.goal.tolist() if engine.goal is not None else None))+'\n')
+    start=0.
+    previous_send=previous_deadline=None
     try:
         while not rospy.is_shutdown():
-            start=time.monotonic()
-            with lock:
+            with wake:
+                # A new cloud or operator input can advance the next check.
+                # Odom alone is sampled at 10 Hz. Never catch up missed ticks.
+                while not rospy.is_shutdown():
+                    delay=check_delay(start,time.monotonic(),latest,events)
+                    if delay<=0:break
+                    wake.wait(delay)
+                if rospy.is_shutdown():break
+                start=time.monotonic()
                 batch=dict(latest);latest.clear();commands=list(events);events.clear();dropped=dict(drops)
+            last_input_error=None
             for k in ('odom','metadata'):
                 if k in batch:input_one(batch[k])
             for e in commands:
                 if e[0]=='floor':input_one(e)
-            if 'cloud' in batch:input_one(batch['cloud'])
+            map_ms=None
+            if 'cloud' in batch:
+                update_start=time.monotonic()
+                input_one(batch['cloud'])
+                map_ms=round(1000*(time.monotonic()-update_start),2)
+                # Ground fitting can span several odometry callbacks. Retain
+                # actual receipt times and let a pose reset invalidate this map.
+                with wake:
+                    newer_pose=latest.pop('odom',None)
+                    if 'direction' in latest and not events and not commands:
+                        batch['direction']=latest.pop('direction')
+                if newer_pose is not None:input_one(newer_pose)
             if 'direction' in batch:input_one(batch['direction'])
             for e in commands:
                 if e[0]!='floor':input_one(e)
-            snap=engine.snapshot(time.monotonic())
+            plan_start=time.monotonic()
+            snap=engine.snapshot(plan_start)
+            computed=time.monotonic()
+            if link:
+                packet=plan_packet(engine,snap,plan_start,last_input_error)
+                link.send(json.dumps(packet,allow_nan=False).encode())
+                sent=time.monotonic()
+                while True:
+                    try:
+                        reply=link.recv(1024)
+                    except BlockingIOError:
+                        break
+                    if not reply:
+                        raise ConnectionError('handoff_disconnected')
+                    control_status='LIVE | '+reply.decode()
+                snap.update(handoff=control_status,plan_permit=packet['reason'])
+            else:
+                sent=computed
+            timing=dict(mono=sent,source_stamp=snap['source_stamp'],reason=snap['reason'],
+                        interval_ms=round(1000*(sent-previous_send),2) if previous_send is not None else None,
+                        cloud_update_ms=map_ms,check_ms=round(1000*(computed-plan_start),2),
+                        pose_left_ms=remaining_ms(engine.pose_clock.deadline,sent),
+                        voxel_left_ms=remaining_ms(engine.voxel_clock.deadline,sent),
+                        direction_left_ms=remaining_ms(engine.direction[1],sent) if engine.direction is not None else None)
+            if link:
+                deadline=packet.get('deadline')
+                timing.update(permit=packet['reason'],
+                              plan_left_ms=remaining_ms(deadline,sent) if deadline is not None else None,
+                              previous_left_ms=remaining_ms(previous_deadline,sent) if previous_deadline is not None else None)
+                previous_deadline=deadline
+            previous_send=sent
+            timings.write(json.dumps(timing,allow_nan=False)+'\n')
             header=Header(frame_id=snap['frame'],stamp=rospy.Time.from_sec(snap['source_stamp']))
             path=NavPath(header=header)
             for xyz in snap['path']:
@@ -114,21 +198,29 @@ def main():
             velocity=TwistStamped();velocity.header.frame_id=settings['body_frame'];velocity.header.stamp=header.stamp
             velocity.twist.linear.x,velocity.twist.angular.z=snap['candidate']
             pubs['candidate_velocity'].publish(velocity)
-            marker=Marker(header=header,ns='obstacle_only_assumed_flat_area',type=Marker.CUBE_LIST)
-            marker.pose.orientation.w=1.;marker.scale.x=marker.scale.y=snap['resolution']*.95;marker.scale.z=.015
-            marker.color.a=1.;marker.action=Marker.ADD if snap['valid'] else Marker.DELETE
-            if snap['valid']:
-                y,x=np.nonzero(snap['grid']>=0)
-                for cy,cx in zip(y,x):
-                    xy=snap['origin']+(np.array([cx,cy])+.5)*snap['resolution']
-                    marker.points.append(Point(xy[0],xy[1],snap['floor_z']+engine.voxel_size*.5+.01))
-                    marker.colors.append(ColorRGBA(1.,.05,.05,1.) if snap['grid'][cy,cx]==100 else ColorRGBA(1.,.55,.05,.55) if snap['grid'][cy,cx]==50 else ColorRGBA(.20,.30,.42,.15))
-            pubs['map'].publish(marker)
+            visuals.offer(plan_start,snap['frame'],snap['source_stamp'],engine.voxel_size,
+                          {k:snap.get(k) for k in PLAN_VISUAL_FIELDS})
             label=Marker(header=header,ns='obstacle_preview_label',type=Marker.TEXT_VIEW_FACING)
             label.pose.orientation.w=1.;label.scale.z=.12;label.color.r=label.color.g=label.color.a=1.
             if snap['pose']:
                 label.pose.position.x,label.pose.position.y,z=snap['pose']['position'];label.pose.position.z=z+.7
-            label.text='OBSTACLE ONLY | ASSUMED FLAT | NO CONTROL\n'+snap['reason']+'   v %.2f   w %.2f'%tuple(snap['candidate'])
+            label.text=control_status+'\n'+snap['ground_model'].upper()+' GROUND | '+snap['reason']+'   v %.2f   w %.2f'%tuple(snap['candidate'])
+            if snap['valid'] and snap['start_zone_centre_xy'] is not None:
+                label.text+='\nFIXED START %.2f m | assumed %d cells'%(snap['start_zone_radius_m'],snap['assumed_start_cells'])
+            if snap['start_clearance_override']:
+                label.text+='\nSTART IN CLEARANCE | ROUTE ONLY | ZERO VELOCITY'
+                label.color.g=.55
+            if snap['ground_coverage_ratio'] is not None:
+                label.text+='\nGround %.1f%% | Low %d | Unresolved %d'%(
+                    100*snap['ground_coverage_ratio'],snap['low_return_cells'],snap['unresolved_cells'])
+                label.text+=' | '+snap['ground_fit']['state']
+            if snap['planned_distance_m'] is not None:
+                label.text+=' | Path end %.2f m'%snap['planned_distance_m']
+            sweep=snap['sweep']
+            if 'mode' in sweep:
+                label.text+='\nSweep %s | %s'%(sweep['mode'],sweep['state'])
+                if sweep['first_block']:
+                    label.text+=' | '+sweep['first_block']['kind']+' | ROUTE ONLY'
             pubs['label'].publish(label)
             goal=Marker(header=header,ns='obstacle_preview_goal',type=Marker.SPHERE)
             goal.action=Marker.ADD if snap['goal'] is not None and snap['valid'] else Marker.DELETE
@@ -148,9 +240,10 @@ def main():
                     footprint.points.append(Point(pt[0],pt[1],snap['floor_z']+.12))
                 footprint.action=Marker.ADD
             pubs['footprint'].publish(footprint)
-            status={k:v for k,v in snap.items() if k not in ('grid','pose','origin','path')}
+            status={k:v for k,v in snap.items() if k not in ('grid','pose','origin','path','assumed_start','uncertain','sweep_visual')}
             status.update(path_points=len(snap['path']),input_error=last_input_error,queue_drops=dropped,
-                          received_voxels=engine.received_points,excluded_floor_voxels=engine.filtered_floor_points,
+                          timing=timing,marker_worker_alive=visuals.process.is_alive(),marker_queue_drops=visuals.drops,
+                          received_voxels=engine.received_points,ground_candidate_voxels=engine.ground_points,
                           excluded_above_envelope_voxels=engine.out_of_envelope_points,
                           floor_z=engine.floor_z,area_centre=engine.area_centre.tolist() if engine.area_centre is not None else None)
             pubs['status'].publish(String(data=json.dumps(status,allow_nan=False)))
@@ -158,9 +251,12 @@ def main():
                 log.write(json.dumps(status,allow_nan=False)+'\n')
                 print('OBSTACLE_PREVIEW',snap['reason'],'path',len(snap['path']),'candidate',snap['candidate'],flush=True)
                 next_report=start+1.
-            time.sleep(max(.01,.2-(time.monotonic()-start)))
     finally:
-        log.close();inputs.close()
+        if link:
+            link.close()
+        visuals.close()
+        for sub in subs:sub.unregister()
+        log.close();inputs.close();timings.close()
 
 
 if __name__=='__main__':main()

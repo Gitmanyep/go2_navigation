@@ -85,7 +85,9 @@ Native cloud: waiting for data 表示尚未收到点云，原厂端点存在并�
 
 解码采用开源客户端记录的 128×128×Z、X 位序 MSB-first、LZ4 block 格式。新增的 `native/voxel_message.py` 根据宇树官方 C++ SDK 定义字段，保留 `vendor/` 快照。先前本地 SDK 快照实际缺少这个 Python 类型；本轮真实 DDS 订阅匹配回调已确认原厂发布端可匹配，但具体数据内容和实际 width 值仍待原厂地图出流后采样。遇到其他维度会明确报错，不猜测解码。
 
-只依赖已有 NumPy、ROS Noetic 和系统 `liblz4`（Ubuntu 包 `liblz4-1`），不要求安装整套 WebRTC、浏览器 UI 或额外 Python lz4 包。立方体超过 100000 个时等间隔抽样显示，完整解码点云仍发布并记录原始/显示数量；这不会制造新点。原厂地图按世界 Z=0..2 米固定色带着色，地面不在零高程时颜色可能不同；颜色不表示可走。
+只依赖已有 NumPy、ROS Noetic 和系统 `liblz4`（Ubuntu 包 `liblz4-1`）。桥接先发布完整解码点云，独立线程读取里程计并发布 TF。独立显示进程以最高 2.5 Hz 绘制立方体，超过 100000 个时仅对显示数据等间隔抽样。显示队列满时跳过该次绘图，不等待 RViz。原厂地图按世界 Z=0..2 米固定色带着色，颜色不表示可走。
+
+`voxel_samples.jsonl` 的 `processing_ms` 从读取压缩帧后计到完整点云发布调用返回，不包含绘图、磁盘记录和后续 ROS 传输。`display_candidate_voxels` 是抽样后供显示的数量。查看 `status.jsonl` 中 `voxel_display.worker_alive` 和 `queue_drops` 可以区分显示进程故障和体素源断流。
 
 断流超过 1 秒、时间重复、明显积压或解码失败后清空体素层；每个立方体 Marker 另有 1 秒寿命，桥接退出后不会永久挂着旧地图。源时钟或坐标帧跳变要求重启入口。初次收到数据时的历史延迟、硬件同步和定位精度仍未经验证。
 

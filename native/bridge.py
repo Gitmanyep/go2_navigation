@@ -4,6 +4,7 @@ from collections import Counter
 import json
 from pathlib import Path
 import sys
+import threading
 import time
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:sys.path.insert(0,str(ROOT))
@@ -60,14 +61,16 @@ def main():
     if args.voxel:
         from native.voxel_message import VoxelMapCompressed_
         from native.voxel import decode_message, VoxelFreshness
-        from native.voxel_ros import cloud_message, voxel_marker
+        from native.voxel_ros import cloud_message
+        from native.marker_worker import MarkerWorker
         schema += [('voxel_cloud','rt/utlidar/voxel_map',PointCloud2_,PointCloud2),
                    ('voxel_decoded','rt/utlidar/voxel_map_compressed',VoxelMapCompressed_,PointCloud2)]
-        voxel_pub=rospy.Publisher('/go2/native/voxel_cubes',Marker,queue_size=1)
+        visuals=MarkerWorker('voxel')
+        rospy.on_shutdown(visuals.close)
         voxel_clock=VoxelFreshness()
         voxel_header=None
         voxel_resolution=.1
-        voxel_was_visible=False
+        voxel_active=False
     dds_matches={}
     def voxel_listener(key):
         def matched(reader,event):
@@ -112,31 +115,6 @@ def main():
             else:details[k]=dict(points=m.width*m.height,frame=m.header.frame_id,
                                 fields=[f.name for f in m.fields])
             return out
-        if args.voxel and isinstance(m,VoxelMapCompressed_):
-            nonlocal voxel_header,voxel_resolution,voxel_was_visible
-            started=time.monotonic()
-            wire=dict(stamp=m.stamp,frame_id=m.frame_id,resolution=m.resolution,
-                      origin=list(m.origin),width=list(m.width),src_size=m.src_size)
-            details['voxel_wire']=dict(wire,compressed_bytes=len(m.data))
-            if len(m.data)<=2**21 and not (args.output/'voxel_first_frame.json').exists():
-                (args.output/'voxel_first_frame.bin').write_bytes(bytes(m.data))
-                (args.output/'voxel_first_frame.json').write_text(json.dumps(wire,indent=2))
-            points,info=decode_message(m)
-            voxel_clock.observe(m.stamp,m.frame_id,started)
-            voxel_header=Header(stamp=rospy.Time.from_sec(m.stamp),frame_id=m.frame_id)
-            voxel_resolution=m.resolution
-            # Bound Python ROS Marker allocation separately from the decoder.
-            stride=max(1,(len(points)+99999)//100000)
-            displayed=points[::stride]
-            voxel_pub.publish(voxel_marker(displayed,voxel_header,m.resolution))
-            voxel_was_visible=True
-            out=cloud_message(points,voxel_header)
-            info.update(receive_monotonic_s=started,displayed_voxels=len(displayed),
-                        processing_ms=round((time.monotonic()-started)*1000,3),
-                        timestamp_alignment_verified=False,initial_transport_latency_verified=False)
-            details[k]=info
-            voxel_samples.write(json.dumps(info)+'\n')
-            return out
         if isinstance(m,PoseStamped_):
             out=PoseStamped(header=header(m.header));pose(out.pose,m.pose)
             return out
@@ -155,7 +133,7 @@ def main():
             tf.transform.rotation=out.pose.pose.orientation
             if k=='odom' and out.child_frame_id and out.child_frame_id!=out.header.frame_id:
                 tf_pub.publish(TFMessage([tf]))
-            details[k]=dict(frame=out.header.frame_id,child=out.child_frame_id)
+            if k!='odom':details[k]=dict(frame=out.header.frame_id,child=out.child_frame_id)
             return out
         if isinstance(m,LidarState_):
             details[k]={f:getattr(m,f) for f in ('firmware_version','software_version','sdk_version','error_state','dirty_percentage',
@@ -163,35 +141,96 @@ def main():
             return String(data=json.dumps(details[k]))
         details[k]=m.data[:2500]
         return String(data=m.data[:10000])
+    def publish_voxel(m, started):
+        nonlocal voxel_header,voxel_resolution,voxel_active
+        points,info=decode_message(m)
+        voxel_clock.observe(m.stamp,m.frame_id,started)
+        voxel_header=Header(stamp=rospy.Time.from_sec(m.stamp),frame_id=m.frame_id)
+        voxel_resolution=m.resolution
+        # Send the complete navigation cloud before any display work or disk I/O.
+        pubs['voxel_decoded'].publish(cloud_message(points,voxel_header))
+        published=time.monotonic()
+        voxel_active=True
+        stride=max(1,(len(points)+99999)//100000)
+        displayed=points[::stride]
+        visuals.offer(started,m.frame_id,m.stamp,m.resolution,displayed)
+        info.update(receive_monotonic_s=started,display_candidate_voxels=len(displayed),
+                    processing_ms=round((published-started)*1000,3),
+                    timestamp_alignment_verified=False,initial_transport_latency_verified=False)
+        details['voxel_decoded']=info
+        voxel_samples.write(json.dumps(info)+'\n')
+        wire=dict(stamp=m.stamp,frame_id=m.frame_id,resolution=m.resolution,
+                  origin=list(m.origin),width=list(m.width),src_size=m.src_size)
+        details['voxel_wire']=dict(wire,compressed_bytes=len(m.data))
+        if len(m.data)<=2**21 and not (args.output/'voxel_first_frame.json').exists():
+            (args.output/'voxel_first_frame.bin').write_bytes(bytes(m.data))
+            (args.output/'voxel_first_frame.json').write_text(json.dumps(wire,indent=2))
+
+    # Each DDS reader has a single owner. Publish odometry and TF even while
+    # other channels decode clouds. Hand off only a complete metrics tuple.
+    odom_reader=readers.pop('odom')
+    odom_stats=(0,None,None,0,None)
+    def odometry_loop():
+        nonlocal odom_stats
+        count,received_at,info,failed,error=odom_stats
+        while not rospy.is_shutdown():
+            for m in odom_reader.take(1):
+                if isinstance(m,InvalidSample):continue
+                try:
+                    now=time.monotonic()
+                    out=convert('odom',m)
+                    pubs['odom'].publish(out)
+                    count+=1
+                    received_at=now
+                    info=dict(frame=out.header.frame_id,child=out.child_frame_id)
+                except (AttributeError,TypeError,ValueError,OverflowError) as exc:
+                    failed+=1
+                    error=str(exc)
+                odom_stats=(count,received_at,info,failed,error)
+            time.sleep(.015)
+
     if cfg['radar_on'] and not args.no_radar_on:
         switch=ChannelPublisher('rt/utlidar/switch',String_);switch.Init()
         time.sleep(.5);switch.Write(String_('ON'))
     args.output.mkdir(parents=True,exist_ok=True)
     voxel_samples=(args.output/'voxel_samples.jsonl').open('a',buffering=1) if args.voxel else None
+    odometry=threading.Thread(target=odometry_loop,name='native-odom',daemon=True)
+    odometry.start()
     next_report=time.monotonic()
     with (args.output/'status.jsonl').open('a',buffering=1) as log:
         while not rospy.is_shutdown():
-            now=time.monotonic()
+            if not odometry.is_alive() and not rospy.is_shutdown():
+                raise RuntimeError('odometry_reader_exited')
             for k,reader in readers.items():
                 for m in reader.take(1):
                     if isinstance(m,InvalidSample):
                         continue
                     try:
-                        pubs[k].publish(convert(k,m));counts[k]+=1;received[k]=now
+                        received_at=time.monotonic()
+                        if k=='voxel_decoded':publish_voxel(m,received_at)
+                        else:pubs[k].publish(convert(k,m))
+                        counts[k]+=1;received[k]=received_at
                     except (AttributeError,TypeError,ValueError,OverflowError) as exc:
                         errors[k]+=1;details[k+'_error']=str(exc)
                         if k=='voxel_decoded':voxel_clock.invalidate(str(exc))
-            if args.voxel and voxel_was_visible and not voxel_clock.valid(time.monotonic()):
-                voxel_pub.publish(voxel_marker([],voxel_header,voxel_resolution,valid=False))
+            if args.voxel and voxel_active and not voxel_clock.valid(time.monotonic()):
                 pubs['voxel_decoded'].publish(cloud_message([],voxel_header))
-                voxel_was_visible=False
-            if now>=next_report:
+                visuals.offer(time.monotonic(),voxel_header.frame_id,voxel_header.stamp.to_sec(),voxel_resolution,None)
+                voxel_active=False
+            if time.monotonic()>=next_report:
+                count,received_at,info,failed,error=odom_stats
+                if received_at is not None:
+                    counts['odom'],received['odom'],details['odom']=count,received_at,info
+                if failed:
+                    errors['odom'],details['odom_error']=failed,error
+                now=time.monotonic()
                 ages={k:round(now-v,3) for k,v in received.items()}
                 report=dict(source=str(ROOT),sdk=str(ROOT/'vendor/unitree_sdk2_python'),
                     counts=dict(counts),receive_age_s=ages,details=details,errors=dict(errors),
                     cloud_deskewed_cleanup_totals=dict(cleanup_totals),motion_commands_sent=0)
                 if args.voxel:
                     report['voxel_display']=dict(valid=voxel_clock.valid(now),
+                        worker_alive=visuals.process.is_alive(),queue_drops=visuals.drops,
                         reason=voxel_clock.error or ('receiving' if voxel_clock.valid(now) else 'voxel_timeout'),
                         dds_matches=dict(dds_matches),
                         timestamp_alignment_verified=False,traversability_suitable_for_control=False)
@@ -201,8 +240,8 @@ def main():
                 marker.header=Header(stamp=rospy.Time.now(),frame_id=cfg['fixed_frame'])
                 marker.ns='native_status';marker.type=Marker.TEXT_VIEW_FACING
                 marker.pose.orientation.w=1.
-                marker.pose.position.x,marker.pose.position.y=position[:2]
-                marker.pose.position.z=position[2]+.7
+                marker.pose.position.x,marker.pose.position.y,z=position
+                marker.pose.position.z=z+.7
                 marker.scale.z=.12
                 marker.color.r=marker.color.g=marker.color.a=1.
                 marker.text=('Native cloud: waiting for data' if 'cloud' not in ages else

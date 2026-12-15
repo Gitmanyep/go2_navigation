@@ -1,0 +1,49 @@
+"""Private, same-host planner lease. No ROS or robot dependencies."""
+import math
+
+MAX_FORWARD = .50
+MAX_YAW = .80
+MAX_AGE = .35
+
+
+def live_settings(settings):
+    # Apply the limits BEFORE checking the swept footprint, never reshape a
+    # checked twist on its way to the robot.
+    if settings.get('ground_model') != 'local' or settings.get('footprint_shape') != 'rectangle':
+        raise ValueError('local_ground_and_rectangular_sweep_required')
+    return dict(settings, candidate_max_speed_mps=min(MAX_FORWARD, settings['candidate_max_speed_mps']),
+                candidate_max_yaw_rps=min(MAX_YAW, settings['candidate_max_yaw_rps']),
+                input_timeout_s=min(.5, settings['input_timeout_s']),
+                pose_timeout_s=min(.3, settings['pose_timeout_s']))
+
+
+def plan_packet(engine, snap, started, input_error):
+    """A negative packet must revoke the previous plan immediately."""
+    reason = snap['reason']
+    packet = dict(started=started, reason=reason)
+    if input_error:
+        return dict(packet, reason=input_error)
+    if not snap['valid'] or reason != 'obstacle_only_path_preview':
+        return packet
+    sweep = snap['sweep']
+    if (snap['start_clearance_override'] or snap['ground_fit']['state'] != 'connected'
+            or len(snap['path']) < 2 or snap['planned_distance_m'] <= engine.s['grid_resolution_m']
+            or sweep['state'] != 'clear' or sweep['first_block'] is not None
+            or sweep['requested_candidate'] != snap['candidate'] or not any(snap['candidate'])):
+        return dict(packet, reason='route_only_or_at_goal')
+    deadline = min(started + MAX_AGE, engine.pose_clock.deadline, engine.voxel_clock.deadline)
+    if engine.direction is not None:
+        deadline = min(deadline, engine.direction[1])
+    return dict(packet, reason='ready', deadline=deadline, twist=snap['candidate'])
+
+
+def checked_twist(packet, now):
+    if packet.get('reason') != 'ready':
+        return None
+    v, w = packet['twist']
+    start, end = packet['started'], packet['deadline']
+    if (not all(type(x) in (float, int) and math.isfinite(x) for x in (v, w, start, end))
+            or not start <= now < end <= start + MAX_AGE
+            or not 0 <= v <= MAX_FORWARD or abs(w) > MAX_YAW or not (v or w)):
+        return None
+    return v, 0., w

@@ -1,0 +1,267 @@
+"""Control-only regressions. No ROS, DDS, point clouds or robot connection."""
+import json
+from pathlib import Path
+import socket
+import struct
+import sys
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]/'control'))
+from factory_backend import FactoryVelocityClient
+from planner_handoff import Handoff, release
+from remote_handoff_preview import RemoteHandoff
+
+NEUTRAL = (0.,) * 4
+AB = 0x300
+Y = 1 << 11
+
+
+def lowstate(tick, keys, lx=0.):
+    data = bytearray(40)
+    struct.pack_into('<Hf', data, 2, keys, lx)
+    return SimpleNamespace(tick=tick, wireless_remote=data)
+
+
+class RemoteTickTests(unittest.TestCase):
+    def test_quick_chord_requires_overlap_then_full_release(self):
+        gate = RemoteHandoff()
+        gate.observe_lowstate(lowstate(1, 0), 0.)
+        gate.observe_lowstate(lowstate(2, 0x100), .01)
+        gate.observe_lowstate(lowstate(3, AB), .02)
+        self.assertTrue(gate.enable_ready)
+        gate.observe_lowstate(lowstate(4, 0x200), .03)
+        self.assertFalse(gate.tracking_requested)
+        gate.observe_lowstate(lowstate(5, 0), .04)
+        self.assertTrue(gate.tracking_requested)
+        self.assertEqual(gate.requested_at, .04)
+
+    def test_separate_button_presses_do_not_authorize(self):
+        gate = RemoteHandoff()
+        for tick, keys in enumerate((0, 0x100, 0, 0x200, 0)):
+            gate.observe_lowstate(lowstate(tick, keys), tick*.01)
+            self.assertFalse(gate.tracking_requested)
+
+    def test_duplicate_keeps_hold_but_cannot_complete_it(self):
+        gate = RemoteHandoff(hold_s=1.)
+        gate.observe_lowstate(lowstate(1, 0), 0.)
+        for tick in range(2, 7):
+            gate.observe_lowstate(lowstate(tick, AB), (tick-1)*.2)
+        gate.observe_lowstate(lowstate(6, AB), 1.21)
+        self.assertEqual(gate.last_sample, 1.)
+        self.assertEqual(gate.press_started, .2)
+        self.assertFalse(gate.enable_ready)
+        gate.observe_lowstate(lowstate(7, AB), 1.22)
+        gate.observe_lowstate(lowstate(8, 0), 1.23)
+        self.assertTrue(gate.tracking_requested)
+        gate.observe_lowstate(lowstate(8, Y), 1.24)
+        self.assertFalse(gate.tracking_requested)
+        self.assertEqual(gate.reason, 'manual_input')
+        self.assertEqual(gate.duplicate_ticks, 2)
+
+    def test_duplicate_release_never_authorizes(self):
+        gate = RemoteHandoff()
+        gate.observe_lowstate(lowstate(1, 0), 0.)
+        gate.observe_lowstate(lowstate(2, AB), .1)
+        gate.observe_lowstate(lowstate(2, 0), .11)
+        gate.observe_lowstate(lowstate(3, 0), .12)
+        self.assertFalse(gate.tracking_requested)
+
+    def test_repeats_cannot_extend_authorization_or_hide_stick(self):
+        for lx, at, reason in [(0., .51, 'remote_timeout'), (.2, .25, 'manual_input'),
+                               (float('nan'), .25, 'invalid_remote_input')]:
+            with self.subTest(reason=reason):
+                gate = RemoteHandoff()
+                gate.observe_lowstate(lowstate(1, 0), 0.)
+                gate.observe_lowstate(lowstate(2, AB), .1)
+                gate.observe_lowstate(lowstate(3, 0), .2)
+                self.assertTrue(gate.tracking_requested)
+                gate.observe_lowstate(lowstate(3, 0), .23)
+                gate.observe_lowstate(lowstate(3, 0, lx), at)
+                self.assertFalse(gate.tracking_requested)
+                self.assertEqual(gate.reason, reason)
+
+    def test_wrap_and_rollback_are_distinct(self):
+        gate = RemoteHandoff()
+        gate.observe_lowstate(lowstate(0xffffffff, 0), 0.)
+        gate.observe_lowstate(lowstate(0, AB), .1)
+        self.assertEqual(gate.press_started, .1)
+        gate.observe_lowstate(lowstate(0xffffffff, AB), .11)
+        self.assertEqual(gate.sample_status, 'backward_tick')
+        self.assertIsNone(gate.press_started)
+
+
+def authorize(gate):
+    gate.observe(NEUTRAL, 0, 0.)
+    for i in range(1, 7):
+        gate.observe(NEUTRAL, AB, i*.2)
+        assert not gate.tracking_requested
+    gate.observe(NEUTRAL, 0, 1.3)
+    assert gate.tracking_requested
+
+
+class HandoffTests(unittest.TestCase):
+    def test_all_buttons_including_enable_cancel_without_rearming(self):
+        for keys in [1 << i for i in range(16)] + [AB]:
+            with self.subTest(keys=keys):
+                gate = RemoteHandoff()
+                authorize(gate)
+                gate.observe(NEUTRAL, keys, 1.31)
+                gate.observe(NEUTRAL, 0, 1.32)
+                self.assertFalse(gate.tracking_requested)
+
+    def test_stick_timeout_and_start_with_buttons_down(self):
+        gate = RemoteHandoff()
+        for i in range(12):
+            gate.observe(NEUTRAL, AB, i*.1)
+        gate.observe(NEUTRAL, 0, 1.2)
+        self.assertFalse(gate.tracking_requested)
+        gate = RemoteHandoff()
+        authorize(gate)
+        gate.observe((.1,0.,0.,0.), 0, 1.4)
+        self.assertFalse(gate.tracking_requested)
+        gate = RemoteHandoff()
+        authorize(gate)
+        gate.tick(1.61)
+        self.assertFalse(gate.tracking_requested)
+
+    def setUp(self):
+        self.now = 1.31
+        clock = patch('planner_handoff.time.monotonic', side_effect=lambda:self.now)
+        clock.start()
+        self.addCleanup(clock.stop)
+        self.avoid = Mock()
+        self.avoid.SwitchGet.return_value = (0, True)
+        self.avoid.Move.return_value = self.avoid.UseRemoteCommandFromApi.return_value = 0
+        self.sport = Mock()
+        self.sport.StopMove.return_value = 0
+        self.client = FactoryVelocityClient(self.sport, self.avoid, True, Mock(),
+            lambda:(0, {'name':'mcf'}), clock=lambda:self.now)
+        self.tx, rx = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        self.addCleanup(self.tx.close)
+        self.addCleanup(rx.close)
+        rx.setblocking(False)
+        self.controller = Handoff(self.client, rx, lambda:False)
+        authorize(self.controller.gate)
+
+    def plan(self, t, reason='ready'):
+        data = dict(started=t, deadline=t+.25, reason=reason, twist=[.1, 0.])
+        self.tx.send(json.dumps(data).encode())
+
+    def test_wait_keeps_manual_until_a_new_fresh_plan(self):
+        self.plan(1.0)  # Already expired at release.
+        self.controller.step()
+        self.controller.report()
+        self.assertIn(b'MANUAL | waiting_for_plan', self.tx.recv(4096))
+        self.plan(1.35, 'native_input_timeout')
+        self.now = 1.4
+        self.controller.step()
+        self.avoid.Move.assert_not_called()
+        self.avoid.UseRemoteCommandFromApi.assert_not_called()
+        self.now = 1.49
+        self.plan(self.now)
+        self.controller.step()
+        self.avoid.Move.assert_called_once_with(.1, 0., 0.)
+        self.assertTrue(self.client.api_owned)
+
+    def test_timeout_is_measured_from_release_not_latest_packet(self):
+        for now in (1.5, 1.7, 1.9, 2.1, 2.31):
+            self.now = now
+            self.controller.gate.observe(NEUTRAL, 0, now)
+            self.plan(now, 'native_input_timeout')
+            self.controller.step()
+        self.assertEqual(self.controller.gate.reason, 'plan_wait_timeout')
+        self.now = 2.32
+        self.plan(self.now)
+        self.controller.step()
+        self.avoid.UseRemoteCommandFromApi.assert_not_called()
+        self.avoid.Move.assert_not_called()
+
+    def test_manual_veto_while_waiting_is_latched(self):
+        self.controller.step()
+        self.controller.observe(lowstate(1, Y))
+        self.controller.observe(lowstate(2, 0))
+        self.plan(self.now)
+        self.controller.step()
+        self.avoid.Move.assert_not_called()
+        self.avoid.UseRemoteCommandFromApi.assert_not_called()
+
+    def test_block_during_wait_cannot_resume_on_next_packet(self):
+        self.plan(1.305, 'sweep_blocked')
+        self.plan(self.now)
+        self.controller.step()
+        self.assertEqual(self.controller.gate.reason, 'sweep_blocked')
+        self.avoid.UseRemoteCommandFromApi.assert_not_called()
+
+    def test_late_rpc_cannot_grant_ownership(self):
+        for now in (1.5, 1.7, 1.9, 2.1, 2.25):
+            self.controller.gate.observe(NEUTRAL, 0, now)
+        self.now = 2.25
+        self.plan(self.now)
+        def delayed_switch():
+            self.now = 2.31
+            return 0, True
+        self.avoid.SwitchGet.side_effect = delayed_switch
+        self.controller.step()
+        self.assertEqual(self.controller.gate.reason, 'plan_wait_timeout')
+        self.avoid.Move.assert_not_called()
+        self.avoid.UseRemoteCommandFromApi.assert_not_called()
+
+    def test_new_plan_required_and_short_button_press_latched(self):
+        self.plan(1.29)
+        self.controller.step()
+        self.avoid.Move.assert_not_called()
+        self.plan(self.now)
+        self.controller.step()
+        self.avoid.Move.assert_called_with(.1, 0., 0.)
+        self.controller.gate.observe(NEUTRAL, 1, 1.32)
+        self.controller.gate.observe(NEUTRAL, 0, 1.33)
+        self.now = 1.34
+        self.controller.step()
+        self.avoid.Move.assert_called_with(0., 0., 0.)
+        self.sport.StopMove.assert_called_once()
+        self.avoid.UseRemoteCommandFromApi.assert_called_with(False)
+        self.assertFalse(self.client.api_owned)
+
+    def test_blocked_packet_is_not_skipped(self):
+        self.plan(self.now)
+        self.controller.step()
+        self.plan(1.32, 'sweep_blocked')
+        self.now = 1.33
+        self.plan(self.now)
+        self.controller.step()
+        self.assertFalse(self.client.armed)
+        self.assertFalse(self.controller.gate.tracking_requested)
+
+    def test_cancellation_during_rpc(self):
+        self.plan(self.now)
+        def check():
+            self.controller.gate.observe(NEUTRAL, 1, self.now)
+            return 0, True
+        self.avoid.SwitchGet.side_effect = check
+        self.controller.step()
+        self.avoid.UseRemoteCommandFromApi.assert_not_called()
+        self.avoid.Move.assert_not_called()
+
+    def test_expiry_and_zero_failure_still_release(self):
+        self.plan(self.now)
+        self.controller.step()
+        self.now += .26
+        self.avoid.Move.return_value = -1
+        with self.assertRaisesRegex(RuntimeError, 'zero_velocity_failed'):
+            self.controller.step()
+        self.assertFalse(self.client.api_owned)
+        self.sport.StopMove.assert_called_once()
+        release(self.client)
+        self.sport.StopMove.assert_called_once()
+
+    def test_failed_release_does_not_report_manual_ownership(self):
+        self.plan(self.now)
+        self.controller.step()
+        self.avoid.UseRemoteCommandFromApi.return_value = -1
+        with self.assertRaisesRegex(RuntimeError, 'stop_or_release_unconfirmed'):
+            self.controller.cancel('manual_input')
+        self.assertFalse(self.controller.gate.tracking_requested)
+        self.assertTrue(self.client.api_owned)
+        self.assertFalse(self.client.armed)
