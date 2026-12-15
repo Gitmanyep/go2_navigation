@@ -113,6 +113,21 @@ RViz 的 **Turn sweep** 图层订阅 `/go2/obstacle_preview/sweep`。白框表�
 - `whole_cell_in_zone` 按整个栅格判断。圆未启用时该字段和圆心距离为 `null`。`declared` 是扫掠实际使用的起点例外标记。即使整格在圆内，障碍、待确认风险和边界仍可阻挡。RViz 显示当前阻挡类型、距当前机身中心的距离和 `Zone IN/OUT/OFF`，停车瞬间以日志为准。
 - `first_block.refinement` 给出阻挡格本身的复核状态。`no_return` 表示窗口内无回波，`not_candidate` 表示未进入复核，`budget_skipped` 表示预算不足，`rejected` 和 `accepted` 表示复核未通过或通过，`unavailable` 表示没有复核记录。拟合通过仍需检查锚点连通性和障碍证据。查看 `ground_observed` 核对该格最终是否有地面候选。历史风险格还记录 `history_reviewable` 和 `history_frames`。
 
+### 9×9 复核拒绝原因
+
+当 `refinement=rejected` 时，查看 `plan_timing.jsonl` 的 `sweep_failure.first_block.refinement_detail` 或 `obstacle_status.jsonl` 的 `sweep.first_block.refinement_detail`。`reasons` 保留该格同时未通过的所有条件。其他复核状态不附加拒绝详情。
+
+| 原因 | 实测值与判据 |
+| --- | --- |
+| `wide_neighbours`、`core_inliers` | 9×9 入选邻格数 `eligible_neighbours`、5×5 核心内点数 `core_inliers` 分别与 `min_fit_cells` 比较 |
+| `wide_spread`、`core_spread` | 数量足够但空间分布不足。查看 `geometry_failures` 中初次拟合、两轮 Huber 加权和核心区检查各自的失败记录。行列式 `determinant` 必须严格大于 `must_exceed` |
+| `inlier_count`、`inlier_ratio` | 9×9 内点数和比例分别须达到 `min_inliers` 和 `min_inlier_ratio`。无入选邻格时比例为空 |
+| `slope` | `slope_deg` 超过 `max_slope_deg`，单位为度 |
+| `centre_residual` | 中心高度绝对偏差 `centre_residual_m` 超过 `residual_limit_m`。该上限也用于筛选内点，含数值容差 |
+| `scale_conflict` | 两尺度高度差 `scale_gap_m` 超过 `scale_gap_limit_m`。没有有效 5×5 高度时差值为空，跳过此项 |
+
+`plane_valid=false` 表示 9×9 平面求解缺少支撑，此时坡度和残差只反映计算过程，不能据此推断实际地形。`ground_fit.refine_rejections` 是本帧所有复核格按原因计数的汇总，同一格可以计入多项。判断停车原因时优先查看阻挡格本身。
+
 ## 快照、重置与诊断
 
 地面证据只取最新有效快照。默认 `use_latest_voxel_snapshot=true` 时，曾经有障碍或低矮回波的格子若在新快照中失去这类证据，会转为待确认并保留间距。设为 false 时保留历史红色障碍，仍要求最新地面证据。两种模式都不按时间自动消除风险。

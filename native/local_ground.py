@@ -7,16 +7,22 @@ from scipy.sparse import csr_matrix
 from scipy.sparse.csgraph import connected_components
 from native.footprint_sweep import refinement_tiers
 
+MIN_FIT_CELLS = 6
+MIN_WIDE_INLIERS = 12
 
-def _gradient(count, xx, yy, xy, xz, yz):
+
+def _gradient(count, xx, yy, xy, xz, yz, geometry=None):
     """Solve the two normal equations only for a well-spread footprint."""
     det = xx*yy - xy*xy
-    usable = (count >= 6) & (det > .1*(xx+yy))
+    threshold = .1*(xx+yy)
+    usable = (count >= MIN_FIT_CELLS) & (det > threshold)
+    if geometry is not None:
+        geometry.append((count, det, threshold))
     denom = np.where(usable, det, 1.)
     return (yy*xz-xy*yz)/denom, (xx*yz-xy*xz)/denom, usable
 
 
-def _fit(x, y, z, keep, weights=None):
+def _fit(x, y, z, keep, weights=None, geometry=None):
     """Centred least squares for a batch of small neighbourhoods, in cell units."""
     count = keep.sum(axis=1)
     n = np.maximum(count if weights is None else weights.sum(axis=1), 1e-12)
@@ -30,7 +36,7 @@ def _fit(x, y, z, keep, weights=None):
     mx, my, mz = mean(x), mean(y), mean(z)
     xx, yy, xy = mean(x*x)-mx*mx, mean(y*y)-my*my, mean(x*y)-mx*my
     xz, yz = mean(x*z)-mx*mz, mean(y*z)-my*mz
-    a, b, usable = _gradient(count, xx, yy, xy, xz, yz)
+    a, b, usable = _gradient(count, xx, yy, xy, xz, yz, geometry)
     return a, b, mz-a*mx-b*my, usable
 
 
@@ -77,7 +83,7 @@ def _huber_weights(residual, delta):
     return delta / np.maximum(delta, np.abs(residual))
 
 
-def _wide_fit(base, rows, cols, res, gradient, delta):
+def _wide_fit(base, rows, cols, res, gradient, delta, audit=None):
     """9x9 Huber IRLS, excluding the query. Require independent local support."""
     v, u = np.mgrid[-4:5, -4:5].reshape(2,-1)
     padded = np.pad(base, 4, constant_values=np.nan)
@@ -85,19 +91,42 @@ def _wide_fit(base, rows, cols, res, gradient, delta):
     reach = np.hypot(u,v)*res*gradient + 2*delta
     keep = (np.abs(z) <= reach) & ((u != 0) | (v != 0))
     z = np.where(keep,z,0.)
-    a, b, c, ok = _fit(u,v,z,keep)
+    geometry = [] if audit is not None else None
+    a, b, c, ok = _fit(u,v,z,keep,geometry=geometry)
     for _ in range(2):
         error = z - (a[:,None]*u+b[:,None]*v+c[:,None])
-        a, b, c, enough = _fit(u,v,z,keep,weights=keep*_huber_weights(error,delta))
+        a, b, c, enough = _fit(u,v,z,keep,weights=keep*_huber_weights(error,delta),
+                               geometry=geometry)
         ok &= enough
     error = z - (a[:,None]*u+b[:,None]*v+c[:,None])
-    inliers = keep & (np.abs(error) <= delta+1e-6)
+    residual_limit = delta+1e-6
+    inliers = keep & (np.abs(error) <= residual_limit)
     core = inliers & (np.abs(u)<=2) & (np.abs(v)<=2)
     # Large windows cannot replace absent or collinear 5x5 observations.
-    _, _, _, spread = _fit(u,v,z,core)
+    _, _, _, spread = _fit(u,v,z,core,geometry=geometry)
     count = inliers.sum(axis=1)
-    valid = (ok & spread & (count >= 12) & (3*count >= 2*keep.sum(axis=1))
-             & (np.hypot(a,b) <= gradient*res) & (np.abs(c) <= delta+1e-6))
+    eligible = keep.sum(axis=1)
+    slope = np.hypot(a,b)
+    centre_error = np.abs(c)
+    enough_inliers = count >= MIN_WIDE_INLIERS
+    enough_fraction = 3*count >= 2*eligible
+    slope_ok = slope <= gradient*res
+    centre_ok = centre_error <= residual_limit
+    valid = ok & spread & enough_inliers & enough_fraction & slope_ok & centre_ok
+    if audit is not None:
+        # Reuse the actual comparisons, including the exact integer ratio.
+        # Keep one short vector per metric, never the 9x9 sample arrays.
+        core_count = geometry[-1][0]
+        audit.update(rows=rows, cols=cols, geometry=geometry, eligible=eligible,
+                     inliers=count, slope=slope, res=res, gradient=gradient,
+                     centre_error=centre_error, residual_limit=residual_limit,
+                     failures=dict(
+                         wide_neighbours=eligible < MIN_FIT_CELLS,
+                         wide_spread=~ok & (eligible >= MIN_FIT_CELLS),
+                         core_inliers=core_count < MIN_FIT_CELLS,
+                         core_spread=~spread & (core_count >= MIN_FIT_CELLS),
+                         inlier_count=~enough_inliers, inlier_ratio=~enough_fraction,
+                         slope=~slope_ok, centre_residual=~centre_ok))
     return base[rows,cols]+c, a/res, b/res, valid
 
 
@@ -126,6 +155,8 @@ def _surface(base, xy, centre, settings, voxel_size, info, focus=None, trace=Non
     rows, cols = np.nonzero(suspect)
     limit = settings['ground_refine_max_cells']
     if trace is not None:
+        trace.pop('wide_audit', None)
+        info['refine_rejections'] = {}
         codes = np.zeros_like(base, dtype=np.uint8)
         codes[observed] = 1
         codes[suspect] = 2
@@ -148,9 +179,18 @@ def _surface(base, xy, centre, settings, voxel_size, info, focus=None, trace=Non
     elif len(rows) > limit:
         priority = np.argsort(np.linalg.norm(xy[rows,cols]-centre,axis=1), kind='stable')[:limit]
         rows, cols = rows[priority], cols[priority]
-    h, dx, dy, ok = _wide_fit(base,rows,cols,res,gradient,delta)
+    audit = {} if trace is not None else None
+    h, dx, dy, ok = _wide_fit(base,rows,cols,res,gradient,delta,audit)
     known = local[rows,cols]
-    ok &= ~known | (np.abs(h-height[rows,cols]) <= noise)
+    gap = np.abs(h-height[rows,cols])
+    consistent = ~known | (gap <= noise)
+    ok &= consistent
+    if audit is not None:
+        audit.update(gap=gap, gap_limit=noise)
+        audit['failures']['scale_conflict'] = ~consistent
+        trace['wide_audit'] = audit
+        info['refine_rejections'] = {key: int(np.count_nonzero(mask))
+                                     for key,mask in audit['failures'].items()}
     # Unchecked or conflicting candidate cells remain unknown.
     height[suspect] = np.nan
     selected = rows[ok], cols[ok]
@@ -262,6 +302,45 @@ def refinement_status(trace, cell):
     if not (0 <= y < codes.shape[0] and 0 <= x < codes.shape[1]):
         return 'no_return'
     return ('no_return','not_candidate','budget_skipped','rejected','accepted')[codes[y,x]]
+
+
+def refinement_rejection(trace, cell):
+    """Serialize only a rejected blocking cell from this cloud's fit batch."""
+    audit = trace.get('wide_audit')
+    if audit is None or refinement_status(trace,cell) != 'rejected':
+        return None
+    x,y = cell-trace['origin']
+    matches = np.flatnonzero((audit['rows']==y) & (audit['cols']==x))
+    if len(matches) != 1:
+        return None
+    return _rejection_metrics(audit,matches[0])
+
+
+def _rejection_metrics(audit, i):
+    reasons = [name for name,failed in audit['failures'].items() if failed[i]]
+    eligible = int(audit['eligible'][i])
+    count = int(audit['inliers'][i])
+    gap = float(audit['gap'][i])
+    # Invalid plane geometry can produce placeholder coefficients. Report
+    # computed checks, but flag the slope and residual as unreliable.
+    geometry_failures = {}
+    stages = ('initial','huber_1','huber_2','core_5x5')
+    for stage,(n,det,threshold) in zip(stages,audit['geometry']):
+        if n[i] < MIN_FIT_CELLS or det[i] <= threshold[i]:
+            geometry_failures[stage] = dict(cells=int(n[i]), determinant=float(det[i]),
+                                             must_exceed=float(threshold[i]))
+    return dict(reasons=reasons, geometry_failures=geometry_failures,
+                plane_valid=not any(stage in geometry_failures for stage in stages[:3]),
+                eligible_neighbours=eligible, min_fit_cells=MIN_FIT_CELLS,
+                core_inliers=int(audit['geometry'][-1][0][i]),
+                inlier_count=count, min_inliers=MIN_WIDE_INLIERS,
+                inlier_ratio=count/eligible if eligible else None, min_inlier_ratio=2/3,
+                slope_deg=math.degrees(math.atan(audit['slope'][i]/audit['res'])),
+                max_slope_deg=round(math.degrees(math.atan(audit['gradient'])),12),
+                centre_residual_m=float(audit['centre_error'][i]),
+                residual_limit_m=float(audit['residual_limit']),
+                scale_gap_m=gap if math.isfinite(gap) else None,
+                scale_gap_limit_m=float(audit['gap_limit']))
 
 
 def _ground_coverage(points, x, y, shape, res, reliable):

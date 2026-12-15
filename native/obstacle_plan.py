@@ -12,7 +12,8 @@ import numpy as np
 from scipy.ndimage import distance_transform_edt, binary_dilation, label
 from scipy.spatial.transform import Rotation
 from native.footprint_sweep import check_sweep, initial_body_overlap
-from native.local_ground import estimate as estimate_ground, nearby_floor, refinement_status
+from native.local_ground import (estimate as estimate_ground, nearby_floor,
+                                 refinement_rejection, refinement_status)
 
 class StreamLease:
     """Bound receipt age and later backlog without changing the source epoch."""
@@ -893,6 +894,8 @@ class ObstaclePreview:
                     if hit is not None:
                         cell = tuple(np.floor(np.asarray(hit['cell_xy'])/res).astype(int))
                         hit['refinement'] = refinement_status(self.fit_trace,cell)
+                        if hit['refinement']=='rejected':
+                            hit['refinement_detail'] = refinement_rejection(self.fit_trace,cell)
                         hit['ground_observed'] = cell in self.ground
                         if hit['kind']=='unresolved':
                             hit['history_reviewable'] = cell in self.reviewable

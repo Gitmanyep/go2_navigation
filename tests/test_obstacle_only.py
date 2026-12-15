@@ -6,7 +6,7 @@ import numpy as np
 from native.obstacle_plan import (ObstaclePreview, astar, route_diagnostics, start_zone_contains,
                                   reachable_direction_goal, _departure_eligible)
 from native.footprint_sweep import _overlap, initial_body_overlap, sweep_schedule
-from native.local_ground import _gradient, _huber_weights, _isolated_join
+from native.local_ground import _gradient, _huber_weights, _isolated_join, _rejection_metrics
 ROOT=Path(__file__).resolve().parents[1]
 
 
@@ -180,6 +180,40 @@ class GroundParameterTests(unittest.TestCase):
             self.assertAlmostEqual(gy,b)
         self.assertFalse(_gradient(5,1.,1.,0.,0.,0.)[2])
         self.assertFalse(_gradient(10,1.,1.,1.,0.,0.)[2])
+
+    def test_fit_geometry_trace_preserves_strict_spread_check(self):
+        geometry=[]
+        args=(6,.2,.2,0.,0.,0.)
+        original=_gradient(*args)
+        traced=_gradient(*args,geometry=geometry)
+        self.assertEqual(original,traced)
+        self.assertFalse(traced[2])
+        count,det,limit=geometry[0]
+        self.assertEqual(count,6)
+        self.assertEqual(det,limit)
+
+    def test_rejection_metrics_keep_all_failures(self):
+        # Numeric fit results from the archived 161607 first frame.
+        stages=[(23,24.89488,1.02004),(23,25.47156,1.03232),
+                (23,25.54593,1.034),(5,.48,.152)]
+        audit=dict(geometry=[([n],[det],[limit]) for n,det,limit in stages],
+                   failures=dict(core_inliers=[True],slope=[False],
+                                 centre_residual=[True],scale_conflict=[True]),
+                   eligible=[23],inliers=[20],slope=[.010283263869980921],res=.1,
+                   gradient=math.tan(math.radians(30)),centre_error=[.051932136],
+                   residual_limit=.050001,gap=[.081932136],gap_limit=.039433757)
+        detail=json.loads(json.dumps(_rejection_metrics(audit,0),allow_nan=False))
+        self.assertEqual(detail['reasons'],['core_inliers','centre_residual','scale_conflict'])
+        self.assertEqual(detail['geometry_failures']['core_5x5']['cells'],5)
+        self.assertTrue(detail['plane_valid'])
+        self.assertAlmostEqual(detail['inlier_ratio'],20/23)
+        self.assertAlmostEqual(detail['slope_deg'],5.871239,places=5)
+        self.assertEqual(detail['max_slope_deg'],30)
+        audit.update(eligible=[0],inliers=[0],gap=[float('nan')])
+        unavailable=_rejection_metrics(audit,0)
+        self.assertIsNone(unavailable['inlier_ratio'])
+        self.assertIsNone(unavailable['scale_gap_m'])
+        json.dumps(unavailable,allow_nan=False)
 
     def test_anchor_requires_valid_coordinates(self):
         engine=ObstaclePreview(self.s)
