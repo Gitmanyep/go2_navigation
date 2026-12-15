@@ -103,6 +103,14 @@ RViz 的 **Turn sweep** 图层订阅 `/go2/obstacle_preview/sweep`。白框表�
 
 在 `obstacle_status.jsonl` 中查看 `sweep.state`、`sweep.mode`、`sweep.samples_checked`、`sweep.compute_ms` 和 `sweep.first_block`。阻挡原因包括 `obstacle`、`low_return`、`unresolved`、`unknown`、`outside`。时间 `sample_s` 是首个受阻采样相对起点的时间，包含保守补偿。若看到 `sweep_blocked`，可对比原始建议 `sweep.requested_candidate` 和最终 `candidate`。输入断流时应无扫掠残留且候选为零。
 
+### 排查接管后停车
+
+在 `handoff.log` 找到本次 `PLANNER` 的 `requested_at`，再到 `plan_timing.jsonl` 查看同一次请求、接管之后、`StopMove` 之前的最后几轮 `permit` 和 `mono`。每轮受阻都记录 `sweep_failure`，即使下一轮已交还遥控器也能查到。首次失败、失败类型变化或换一次请求时，`obstacle_status.jsonl` 也立即保存完整状态，包含本轮地面复核统计。预览期间的阻挡本身不能证明曾触发停车。
+
+- `sweep_failure.first_block.kind` 分别用 `obstacle`、`low_return`、`unresolved`、`unknown`、`outside` 表示障碍证据、低矮回波、历史未解除风险、未知地面、地图范围外。采样超限 `sample_limit` 没有阻挡格，`first_block` 为空。
+- `cell_xy` 为阻挡格中心，`centre_xy` 为预测受阻时的机身中心，`robot_xy` 为本轮实际位姿的水平坐标。坐标系见 `frame`。从阻挡格中心到本轮机身中心、预测中心、固定起点圆心的水平距离分别为 `robot_distance_m`、`sample_distance_m`、`zone_distance_m`，单位米。这些距离不代表机身边缘净空。
+- `whole_cell_in_zone` 按整个栅格判断。圆未启用时该字段和圆心距离为 `null`。`declared` 是扫掠实际使用的起点例外标记。即使整格在圆内，障碍、待确认风险和边界仍可阻挡。RViz 显示当前阻挡类型、距当前机身中心的距离和 `Zone IN/OUT/OFF`，停车瞬间以日志为准。
+
 ## 快照、重置与诊断
 
 地面证据只取最新有效快照。默认 `use_latest_voxel_snapshot=true` 时，曾经有障碍或低矮回波的格子若在新快照中失去这类证据，会转为待确认并保留间距。单独看到地面不能解除该限制。设为 false 时保留历史红色障碍，仍要求最新地面证据。两种模式都不按时间自动消除风险，短暂误检也可能阻断路径。

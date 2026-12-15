@@ -95,8 +95,12 @@ def check_sweep(settings, position, yaw, speed, rate, error, voxel_size, *,
             if hits.any():
                 nearby = np.flatnonzero(hits)
                 j = nearby[np.argmin(dx[nearby]**2 + dy[nearby]**2)]
+                # Use the exact grid centre used for the declaration mask.
+                # The virtual outer ring has no corresponding map cell.
+                cell = centres[j] if outside[j] else xy[rows[j], cols[j]]
                 result['first_block'] = dict(kind=kind, sample_s=t, yaw_rad=angle,
-                                             centre_xy=centre.tolist(), cell_xy=centres[j].tolist())
+                                             centre_xy=centre.tolist(), cell_xy=cell.tolist(),
+                                             declared=bool(not outside[j] and declared[rows[j],cols[j]]))
                 break
         if result['first_block'] is not None:
             break

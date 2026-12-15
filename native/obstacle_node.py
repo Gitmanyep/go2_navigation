@@ -2,6 +2,7 @@
 import argparse
 from collections import deque
 import json
+import math
 import socket
 from pathlib import Path
 import sys
@@ -18,6 +19,33 @@ MIN_CHECK_PERIOD = .05
 
 def remaining_ms(deadline, now):
     return round((deadline-now)*1000, 2) if np.isfinite(deadline) else None
+
+
+def sweep_failure(snap):
+    """Capture this check, before a handoff can clear the fixed start zone."""
+    from native.obstacle_plan import start_zone_contains
+    sweep=snap['sweep']
+    if sweep['state'] not in ('blocked','sample_limit'):
+        return None
+    robot=list(map(float,snap['pose']['position'][:2]))
+    centre=snap['start_zone_centre_xy']
+    radius=snap['start_zone_radius_m']
+    result=dict(frame=snap['frame'],robot_xy=robot,mode=sweep['mode'],
+                state=sweep['state'],requested_candidate=sweep['requested_candidate'],
+                start_zone_centre_xy=centre,start_zone_radius_m=radius,
+                start_zone_pressed_at=snap['start_zone_pressed_at'],first_block=None)
+    hit=sweep['first_block']
+    if hit is not None:
+        cell=hit['cell_xy']
+        inside=None
+        if centre is not None:
+            inside=bool(start_zone_contains(cell[0]-centre[0],cell[1]-centre[1],
+                                            snap['resolution'],radius))
+        result['first_block']=dict(hit,robot_distance_m=math.dist(cell,robot),
+            sample_distance_m=math.dist(cell,hit['centre_xy']),
+            zone_distance_m=math.dist(cell,centre) if centre is not None else None,
+            whole_cell_in_zone=inside)
+    return result
 
 
 def check_delay(start, now, latest, events):
@@ -131,6 +159,7 @@ def main():
                 goal=engine.goal.tolist() if engine.goal is not None else None))+'\n')
     start=0.
     previous_send=previous_deadline=None
+    previous_failure=None
     try:
         while not rospy.is_shutdown():
             with wake:
@@ -210,6 +239,17 @@ def main():
                               previous_left_ms=remaining_ms(previous_deadline,sent) if previous_deadline is not None else None)
                 previous_deadline=deadline
             previous_send=sent
+            # The plan packet is already sent. Never wait for the 1 Hz report
+            # to persist a failure, even if it lasts for only a single check.
+            failure=sweep_failure(snap)
+            failure_key=None
+            if failure is not None:
+                timing['sweep_failure']=failure
+                hit=failure['first_block']
+                failure_key=(requested_at,failure['start_zone_pressed_at'],failure['state'],
+                             hit['kind'] if hit else None)
+            new_failure=failure_key is not None and failure_key!=previous_failure
+            previous_failure=failure_key
             timings.write(json.dumps(timing,allow_nan=False)+'\n')
             header=Header(frame_id=snap['frame'],stamp=rospy.Time.from_sec(snap['source_stamp']))
             path=NavPath(header=header)
@@ -251,7 +291,10 @@ def main():
             if 'mode' in sweep:
                 label.text+='\nSweep %s | %s'%(sweep['mode'],sweep['state'])
                 if sweep['first_block']:
-                    label.text+=' | '+sweep['first_block']['kind']+' | ROUTE ONLY'
+                    hit=failure['first_block']
+                    zone={None:'OFF',True:'IN',False:'OUT'}[hit['whole_cell_in_zone']]
+                    label.text+=' | %s %.2fm | Zone %s | ROUTE ONLY'%(
+                        hit['kind'],hit['robot_distance_m'],zone)
             pubs['label'].publish(label)
             goal=Marker(header=header,ns='obstacle_preview_goal',type=Marker.SPHERE)
             goal.action=Marker.ADD if snap['goal'] is not None and snap['valid'] else Marker.DELETE
@@ -278,7 +321,7 @@ def main():
                           excluded_above_envelope_voxels=engine.out_of_envelope_points,
                           floor_z=engine.floor_z,area_centre=engine.area_centre.tolist() if engine.area_centre is not None else None)
             pubs['status'].publish(String(data=json.dumps(status,allow_nan=False)))
-            if start>=next_report:
+            if start>=next_report or new_failure:
                 log.write(json.dumps(status,allow_nan=False)+'\n')
                 print('OBSTACLE_PREVIEW',snap['reason'],'path',len(snap['path']),'candidate',snap['candidate'],flush=True)
                 next_report=start+1.
