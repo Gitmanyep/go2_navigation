@@ -242,9 +242,12 @@ class ObstaclePreview:
         self.compute_samples = deque(maxlen=200)
         self.fit_samples = deque(maxlen=100)
         self.reset_mono = -math.inf
+        self.roll_count = 0
+        self.last_roll_stamp = None
         self._reset_evidence()
 
     def _reset_evidence(self, mono=None, *, keep_hazards=False):
+        self.roll_since = None
         if mono is not None:
             self.reset_mono = max(self.reset_mono, mono)
         self._projection = None
@@ -370,6 +373,57 @@ class ObstaclePreview:
             self.direction_target = None
         self.direction = (unit, receipt_mono+self.s['direction_timeout_s'])
 
+    def _window_motion(self, p, jump, mono):
+        moved = self.floor_pose is not None and np.linalg.norm(p-self.floor_pose) > .25
+        if not jump and not moved:
+            self.roll_since = None
+            return
+        self.floor_samples.clear()
+        follow = self.s.get('reset_map_on_pose_change',False)
+        if follow and not jump and self.s['ground_model']=='local':
+            # Odometry can arrive immediately AFTER processing a cloud. Keep
+            # the measured window and its original deadline until replacement.
+            if self.roll_since is None:
+                self.roll_since = mono
+            return
+        if jump and self.s['ground_model']=='local':
+            self.ground_anchor = None
+        self._reset_evidence(mono, keep_hazards=self.start_zone_centre is not None)
+        if not follow:
+            self.restart_required=True
+            raise ValueError('pose_jump_restart_required')
+        self.area_centre=p[:2].copy()
+        self.floor_pose=p.copy()
+
+    def _roll_target(self, stamp, mono):
+        if (self.roll_since is None or mono < self.roll_since or self.pose is None
+                or not self.pose_clock.valid(mono)
+                or abs(self.pose['stamp']-stamp) > self.s['max_pair_skew_s']):
+            return None
+        return self.pose['position']
+
+    def _commit_roll(self, target, anchor, reach, stamp):
+        if self.ground_fit['state'] != 'connected':
+            # Invalidate the plan rather than reuse the last successful fit.
+            # The pending roll may be retried on the next observation.
+            raise ValueError('rolling_ground_'+self.ground_fit['state'])
+        centre = target[:2]
+        # World cell keys do not shift. Include the peripheral collision band
+        # and half a cell diagonal, so only fully departed cells are evicted.
+        res = self.s['grid_resolution_m']
+        limit = reach + res*math.sqrt(.5)
+        cx, cy = centre
+        self.hazard_stamps = {
+            cell: stamp for cell, stamp in self.hazard_stamps.items()
+            if math.hypot((cell[0]+.5)*res-cx, (cell[1]+.5)*res-cy) <= limit}
+        self.obstacles.intersection_update(self.hazard_stamps)
+        self.area_centre = centre.copy()
+        self.floor_pose = target.copy()
+        self.ground_anchor = anchor
+        self.roll_since = None
+        self.roll_count += 1
+        self.last_roll_stamp = stamp
+
     def pose_input(self, stamp, position, quaternion, frame, child, mono):
         try:
             p, q = np.asarray(position, float), np.asarray(quaternion, float)
@@ -384,26 +438,7 @@ class ObstaclePreview:
             if self.start_zone_centre is not None and (
                     jump or np.linalg.norm(p[:2]-self.start_zone_centre) > self.start_zone_radius):
                 self.start_zone_centre = None
-            moved = self.floor_pose is not None and np.linalg.norm(p-self.floor_pose) > .25
-            if jump or moved:
-                self.floor_samples.clear()
-                # Hand off only a measured anchor. A fresh cloud must still
-                # confirm it before any of the new window can count as ground.
-                if self.s['ground_model']=='local':
-                    fresh = (not jump and self.voxel_clock.valid(mono)
-                             and abs(stamp-self.source_stamp) <= self.s['max_pair_skew_s'])
-                    if fresh and self.next_anchor is not None:
-                        self.ground_anchor = self.next_anchor
-                    elif jump:
-                        self.ground_anchor = None
-                # A rolling window is not a new operator declaration. Do not
-                # forget a hazard inside the still-active departure zone.
-                self._reset_evidence(mono, keep_hazards=self.start_zone_centre is not None)
-                if self.s.get('reset_map_on_pose_change',False):
-                    self.area_centre=p[:2].copy();self.floor_pose=p.copy()
-                else:
-                    self.restart_required=True
-                    raise ValueError('pose_jump_restart_required')
+            self._window_motion(p, jump, mono)
             self.pose = dict(stamp=stamp, position=p.copy(), quaternion=q.copy())
             if self.remote_start:
                 if jump:
@@ -437,7 +472,14 @@ class ObstaclePreview:
             if self.floor_samples and (not self.voxel_clock.valid(mono)
                                        or stamp-self.source_stamp > self.s['input_timeout_s']):
                 self.floor_samples.clear()
+            target = self._roll_target(stamp, mono)
+            anchor = self.ground_anchor
+            if (target is not None and self.next_anchor is not None and self.voxel_clock.valid(mono)
+                    and abs(self.pose['stamp']-self.source_stamp) <= self.s['max_pair_skew_s']):
+                anchor = self.next_anchor
             self.voxel_clock.observe(stamp, frame, mono)
+            if target is not None and not self.voxel_clock.valid(mono):
+                raise ValueError('native_input_timeout')
             self.source_stamp = stamp
             self.received_points = len(a)
             if voxel_size is not None:
@@ -464,9 +506,11 @@ class ObstaclePreview:
             # larger historical size only for conservative XY inflation.
             half = self.current_voxel_size*.5
             self.ground_band = self.s['ground_tolerance_m']
-            distance = np.linalg.norm(a[:,:2]-self.area_centre, axis=1)
+            centre = self.area_centre if target is None else target[:2]
+            distance = np.linalg.norm(a[:,:2]-centre, axis=1)
             in_area = distance <= self.s['preview_radius_m']
-            near_area = distance <= self.s['preview_radius_m']+self.s['robot_radius_m']+self.voxel_size
+            reach = self.s['preview_radius_m']+self.s['robot_radius_m']+self.voxel_size
+            near_area = distance <= reach
             mask_radius = self.s.get('preview_assumed_self_radius_m', 0.)
             if not math.isfinite(mask_radius) or not 0 <= mask_radius <= .6:
                 raise ValueError('invalid_preview_self_mask')
@@ -480,7 +524,7 @@ class ObstaclePreview:
                 dz = np.full(len(a),np.nan)
                 supported = np.zeros(len(a),bool)
                 local_dz, support, self.next_anchor, self.ground_fit = estimate_ground(
-                    a[near_area], self.area_centre, self.ground_anchor, self.s, self.current_voxel_size)
+                    a[near_area], centre, anchor, self.s, self.current_voxel_size)
                 dz[near_area], supported[near_area] = local_dz, support
                 self.ground_fit['compute_ms'] = (time.monotonic()-started)*1000
                 self.fit_samples.append(self.ground_fit['compute_ms'])
@@ -500,11 +544,17 @@ class ObstaclePreview:
             def cells(mask):
                 return set(map(tuple, np.floor(a[mask,:2]/self.s['grid_resolution_m']).astype(int)))
 
+            ground_cells = cells(ground & in_area)
+            low_cells = cells(low & near_area)
+            obstacles = cells(collision & near_area)
+            # Only this consumer thread reads/writes the map. Commit once the
+            # new layers are ready; never union old ground into a new snapshot.
+            if target is not None:
+                self._commit_roll(target, anchor, reach, stamp)
             self.ground_points = int((ground & in_area).sum())
             self._projection = None
-            self.ground = cells(ground & in_area)
-            self.low_returns = cells(low & near_area)
-            obstacles = cells(collision & near_area)
+            self.ground = ground_cells
+            self.low_returns = low_cells
             self.hazard_stamps.update(dict.fromkeys(obstacles | self.low_returns, stamp))
             if self.s.get('use_latest_voxel_snapshot',False):
                 self.obstacles = obstacles
@@ -555,6 +605,8 @@ class ObstaclePreview:
         grid = np.full((n,n), -1, np.int8)
         out = dict(valid=False, reason=self.last_error or 'waiting_for_native_inputs', frame=self.s['fixed_frame'],
                    source_stamp=self.source_stamp, origin=origin, resolution=res, grid=grid,
+                   roll_pending=self.roll_since is not None, roll_count=self.roll_count,
+                   last_roll_stamp=self.last_roll_stamp,
                    path=[], candidate=[0.,0.], goal=None, floor_z=self.floor_z,
                    floor_source=self.floor_source, floor_confirmation_frames=len(self.floor_samples),
                    pose=self.pose, obstacle_cells=len(self.obstacles), assumption='ground_candidates_with_declared_start',

@@ -160,6 +160,7 @@ def main():
     start=0.
     previous_send=previous_deadline=None
     previous_failure=None
+    reported_rolls=0
     try:
         while not rospy.is_shutdown():
             with wake:
@@ -183,7 +184,7 @@ def main():
                 input_one(batch['cloud'])
                 map_ms=round(1000*(time.monotonic()-update_start),2)
                 # Ground fitting can span several odometry callbacks. Retain
-                # actual receipt times and let a pose reset invalidate this map.
+                # actual receipt times. Ordinary movement only requests a roll.
                 with wake:
                     newer_pose=latest.pop('odom',None)
                     if 'direction' in latest and not events and not commands:
@@ -227,11 +228,16 @@ def main():
             else:
                 sent=computed
             timing=dict(mono=sent,source_stamp=snap['source_stamp'],reason=snap['reason'],
+                        roll_pending=snap['roll_pending'],roll_count=snap['roll_count'],
                         interval_ms=round(1000*(sent-previous_send),2) if previous_send is not None else None,
                         cloud_update_ms=map_ms,check_ms=round(1000*(computed-plan_start),2),
                         pose_left_ms=remaining_ms(engine.pose_clock.deadline,sent),
                         voxel_left_ms=remaining_ms(engine.voxel_clock.deadline,sent),
                         direction_left_ms=remaining_ms(engine.direction[1],sent) if engine.direction is not None else None)
+            if reported_rolls!=snap['roll_count']:
+                timing.update(roll_centre_xy=engine.area_centre.tolist(),
+                              roll_source_stamp=snap['last_roll_stamp'])
+                reported_rolls=snap['roll_count']
             if link:
                 deadline=packet.get('deadline')
                 timing.update(permit=packet['reason'],requested_at=requested_at,
