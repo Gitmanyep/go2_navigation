@@ -7,11 +7,12 @@ from collections import deque
 import heapq
 import math
 import time
+import zlib
 import numpy as np
 from scipy.ndimage import distance_transform_edt, binary_dilation, label
 from scipy.spatial.transform import Rotation
 from native.footprint_sweep import check_sweep, initial_body_overlap
-from native.local_ground import estimate as estimate_ground, nearby_floor
+from native.local_ground import estimate as estimate_ground, nearby_floor, refinement_status
 
 class StreamLease:
     """Bound receipt age and later backlog without changing the source epoch."""
@@ -161,6 +162,9 @@ def start_zone_contains(dx, dy, resolution, radius):
 
 
 def settings_check(s):
+    for name in ('ground_refine_motion_priority','history_ground_review'):
+        if type(s.setdefault(name, False)) is not bool:
+            raise ValueError('invalid_setting:'+name)
     if type(s.setdefault('auto_floor', False)) is not bool:
         raise ValueError('invalid_setting:auto_floor')
     if type(s.get('start_assumed_safe',False)) is not bool:
@@ -212,6 +216,29 @@ def settings_check(s):
     return s
 
 
+def _review_complete(count, elapsed, receipt_elapsed, displacement):
+    return count >= 5 and min(elapsed, receipt_elapsed) >= .5 and displacement >= .10
+
+
+def _review_continues(previous, sample, timeout):
+    gap = min(.35, timeout)
+    return (0 < sample[0]-previous[0] <= gap and 0 < sample[1]-previous[1] <= gap
+            and sample[2]==previous[2] and sample[3]!=previous[3])
+
+
+def _clean_support(centre, neighbours):
+    # All four quadrants in the former hazard cell, plus measured support
+    # in each side neighbour. A single conflicting return sets bit 4.
+    return centre == 15 and len(neighbours)==4 and all(0 < value < 16 for value in neighbours)
+
+
+def _clean_cross(coverage, x, y):
+    if not (0 < x < coverage.shape[1]-1 and 0 < y < coverage.shape[0]-1):
+        return False
+    return _clean_support(coverage[y,x], (coverage[y-1,x], coverage[y+1,x],
+                                          coverage[y,x-1], coverage[y,x+1]))
+
+
 class ObstaclePreview:
     def __init__(self, settings, *, latch_direction_goal=False, remote_start=False):
         self.s = settings_check(dict(settings))
@@ -244,10 +271,13 @@ class ObstaclePreview:
         self.reset_mono = -math.inf
         self.roll_count = 0
         self.last_roll_stamp = None
+        self.history_cleared = 0
         self._reset_evidence()
 
     def _reset_evidence(self, mono=None, *, keep_hazards=False):
         self.roll_since = None
+        self.fit_trace = {}
+        self._break_review()
         if mono is not None:
             self.reset_mono = max(self.reset_mono, mono)
         self._projection = None
@@ -260,11 +290,73 @@ class ObstaclePreview:
         # physical measurements. Only an actual hazard updates its entry.
         if not keep_hazards:
             self.hazard_stamps = {}
+            self.reviewable = set()
             self.voxel_size = self.s['voxel_size_m']
             self.current_voxel_size = self.voxel_size
             self.voxel_size_verified = False
         self.received_points = self.ground_points = self.out_of_envelope_points = 0
         self.voxel_clock.invalidate()
+
+    def _break_review(self):
+        self.review_progress = {}
+        self.review_sample = self.previous_review = None
+
+    def _prepare_review(self, points, stamp, mono, hazards, size):
+        coverage = self.fit_trace.get('coverage')
+        self.reviewable.difference_update(hazards)
+        if (coverage is None or size is None or not self.voxel_size_verified or
+                self.current_voxel_size > self.s['grid_resolution_m']*.5+1e-6):
+            self._break_review()
+            return
+        ox,oy = self.fit_trace['origin']
+        # If all quadrants already had floor alongside the hazard, continued
+        # visibility of that same floor is not new evidence of disappearance.
+        for x,y in hazards:
+            if (int(coverage[y-oy,x-ox]) & 15) != 15:
+                self.reviewable.add((x,y))
+        if self.review_sample is not None:
+            self._break_review()  # an intervening cloud was never validated
+        if self.reviewable:
+            self.review_sample = (stamp, mono, self.current_voxel_size,
+                                  zlib.crc32(np.ascontiguousarray(points)))
+        else:
+            self._break_review()
+
+    def _review_history(self, pos):
+        # Called only after snapshot() verifies the pose and cloud leases.
+        # Several planner checks can share a single source observation.
+        if self.review_sample is None:
+            return
+        stamp, mono, _, _ = self.review_sample
+        previous = self.previous_review
+        self.previous_review, self.review_sample = self.review_sample, None
+        if previous is not None and not _review_continues(previous,self.previous_review,self.s['input_timeout_s']):
+            self.review_progress.clear()
+            if previous[3] == self.previous_review[3]:
+                return
+        coverage = self.fit_trace['coverage']
+        ox,oy = self.fit_trace['origin']
+        progress = {}
+        cleared = []
+        for cell in self.reviewable.intersection(self.ground):
+            if cell in self.obstacles or cell in self.low_returns:
+                continue
+            if not _clean_cross(coverage,cell[0]-ox,cell[1]-oy):
+                continue
+            count, start, received, origin = self.review_progress.get(cell, (0,stamp,mono,pos))
+            if _review_complete(count+1,stamp-start,mono-received,math.dist(origin,pos)):
+                cleared.append(cell)
+            else:
+                progress[cell] = count+1, start, received, origin
+        for cell in cleared:
+            del self.hazard_stamps[cell]
+            self.reviewable.remove(cell)
+        self.history_cleared += len(cleared)
+        self.review_progress = progress
+        self.ground_fit.update(history_reviewing=len(progress),history_cleared=len(cleared),
+                               history_cleared_total=self.history_cleared)
+        if cleared:
+            self.ground_fit['cleared_indices'] = [[int(x),int(y)] for x,y in cleared]
 
     def remote_start_zone(self, pressed_at):
         """One fixed odom centre per A+B chord. Never use a post-press pose."""
@@ -417,6 +509,7 @@ class ObstaclePreview:
             cell: stamp for cell, stamp in self.hazard_stamps.items()
             if math.hypot((cell[0]+.5)*res-cx, (cell[1]+.5)*res-cy) <= limit}
         self.obstacles.intersection_update(self.hazard_stamps)
+        self.reviewable.intersection_update(self.hazard_stamps)
         self.area_centre = centre.copy()
         self.floor_pose = target.copy()
         self.ground_anchor = anchor
@@ -431,8 +524,9 @@ class ObstaclePreview:
                 raise ValueError('odometry_frame_mismatch')
             if p.shape != (3,) or q.shape != (4,) or not np.isfinite(p).all() or not np.isfinite(q).all() or abs(np.linalg.norm(q)-1.) > .01:
                 raise ValueError('invalid_odometry')
-            if self.floor_samples and not self.pose_clock.valid(mono):
+            if not self.pose_clock.valid(mono):
                 self.floor_samples.clear()
+                self._break_review()
             self.pose_clock.observe(stamp, frame, mono)
             jump = self.pose is not None and np.linalg.norm(p-self.pose['position']) > 1.
             if self.start_zone_centre is not None and (
@@ -451,6 +545,7 @@ class ObstaclePreview:
             return True
         except ValueError as exc:
             self.start_zone_centre = None
+            self._break_review()
             self.pose_history.clear()
             self.floor_samples.clear()
             self.pose_clock.invalidate(str(exc)); self.last_error = str(exc)
@@ -472,6 +567,8 @@ class ObstaclePreview:
             if self.floor_samples and (not self.voxel_clock.valid(mono)
                                        or stamp-self.source_stamp > self.s['input_timeout_s']):
                 self.floor_samples.clear()
+            if not self.voxel_clock.valid(mono):
+                self._break_review()
             target = self._roll_target(stamp, mono)
             anchor = self.ground_anchor
             if (target is not None and self.next_anchor is not None and self.voxel_clock.valid(mono)
@@ -521,10 +618,18 @@ class ObstaclePreview:
 
             if self.s['ground_model']=='local':
                 started = time.monotonic()
+                focus = None
+                if (self.s['ground_refine_motion_priority'] and self.s.get('footprint_shape')=='rectangle'
+                        and self.pose is not None and self.pose_clock.valid(mono)
+                        and abs(self.pose['stamp']-stamp) <= self.s['max_pair_skew_s']):
+                    yaw = Rotation.from_quat(self.pose['quaternion']).as_euler('xyz')[2]
+                    focus = (self.pose['position'][:2],yaw,self.voxel_size)
+                self.fit_trace = {}
                 dz = np.full(len(a),np.nan)
                 supported = np.zeros(len(a),bool)
                 local_dz, support, self.next_anchor, self.ground_fit = estimate_ground(
-                    a[near_area], centre, anchor, self.s, self.current_voxel_size)
+                    a[near_area], centre, anchor, self.s, self.current_voxel_size,
+                    focus=focus, trace=self.fit_trace)
                 dz[near_area], supported[near_area] = local_dz, support
                 self.ground_fit['compute_ms'] = (time.monotonic()-started)*1000
                 self.fit_samples.append(self.ground_fit['compute_ms'])
@@ -555,7 +660,10 @@ class ObstaclePreview:
             self._projection = None
             self.ground = ground_cells
             self.low_returns = low_cells
-            self.hazard_stamps.update(dict.fromkeys(obstacles | self.low_returns, stamp))
+            hazards = obstacles | self.low_returns
+            self.hazard_stamps.update(dict.fromkeys(hazards, stamp))
+            if self.s['history_ground_review'] and self.s.get('use_latest_voxel_snapshot'):
+                self._prepare_review(a,stamp,mono,hazards,voxel_size)
             if self.s.get('use_latest_voxel_snapshot',False):
                 self.obstacles = obstacles
             else:
@@ -564,6 +672,7 @@ class ObstaclePreview:
             return True
         except ValueError as exc:
             self.floor_samples.clear()
+            self._break_review()
             self.voxel_clock.invalidate(str(exc)); self.last_error = str(exc)
             return False
 
@@ -626,6 +735,7 @@ class ObstaclePreview:
         if self.restart_required or self.voxel_clock.restart_required or self.pose_clock.restart_required:
             out['reason'] = 'source_or_pose_jump_restart_required'; return out
         if not self.pose_clock.valid(mono) or not self.voxel_clock.valid(mono):
+            self._break_review()
             if self.floor_source == 'searching' and self.last_error in (
                     'auto_floor_confirming','auto_floor_no_support'):
                 self.floor_samples.clear()
@@ -635,7 +745,11 @@ class ObstaclePreview:
         if self.floor_z is None or self.area_centre is None:
             out['reason'] = self.last_error or 'click_floor_to_declare_flat_test_area'; return out
         if abs(self.source_stamp-self.pose['stamp']) > self.s['max_pair_skew_s']:
+            self._break_review()
             out['reason'] = 'voxel_odometry_time_mismatch'; return out
+        self._review_history(pos[:2])
+        out['history_cleared_total'] = self.history_cleared
+        out['history_reviewing'] = len(self.review_progress)
         xy, inside, ground, obstacle, low, unresolved, missing = self._project_evidence(
             grid.shape, origin, res, radius)
         uncertain = (low | unresolved) & ~obstacle
@@ -775,6 +889,14 @@ class ObstaclePreview:
                         xy=xy, inside=inside, ground=ground, obstacle=obstacle,
                         low=low, unresolved=unresolved, declared=declared)
                     sweep['compute_ms'] = (time.monotonic()-sweep_start)*1000
+                    hit = sweep['first_block']
+                    if hit is not None:
+                        cell = tuple(np.floor(np.asarray(hit['cell_xy'])/res).astype(int))
+                        hit['refinement'] = refinement_status(self.fit_trace,cell)
+                        hit['ground_observed'] = cell in self.ground
+                        if hit['kind']=='unresolved':
+                            hit['history_reviewable'] = cell in self.reviewable
+                            hit['history_frames'] = self.review_progress.get(cell,(0,))[0]
                     out.update(sweep=sweep, sweep_visual=visual)
                     if sweep['state']!='clear':
                         reason = 'sweep_'+sweep['state']

@@ -37,6 +37,25 @@ def initial_body_overlap(settings, dx, dy, yaw):
                     settings['grid_resolution_m']/2, 0.)
 
 
+def refinement_tiers(settings, dx, dy, yaw, voxel_size):
+    """Budget ordering only. Bound all forward arcs before a path exists."""
+    c, s = math.cos(yaw), math.sin(yaw)
+    length, width = settings['robot_length_m']/2, settings['robot_width_m']/2
+    half = settings['grid_resolution_m']/2
+    # sweep_schedule limits travel to half a cell per step.
+    pad = half/2
+    body = _overlap(dx, dy, c, s, length, width, half, pad)
+    radius = (math.hypot(length, width) + pad + settings['collision_margin_m']
+              + math.sqrt(2)*(half+voxel_size/2))
+    travel = settings['candidate_max_speed_mps']*settings['sweep_horizon_s']
+    turn = settings['candidate_max_yaw_rps']*settings['sweep_horizon_s']
+    # |sin(wt)| <= |wt| bounds lateral travel; rotations stay in the disk.
+    sweep = np.hypot(dx,dy) <= radius+travel
+    if turn <= math.pi/2:
+        sweep &= (dx*c+dy*s >= -radius) & (np.abs(dy*c-dx*s) <= radius+travel*turn/2)
+    return np.where(body, 0, np.where(sweep, 1, 2))
+
+
 def check_sweep(settings, position, yaw, speed, rate, error, voxel_size, *,
                 xy, inside, ground, obstacle, low, unresolved, declared):
     """Check the next candidate against raw evidence, never the inflated A* grid.

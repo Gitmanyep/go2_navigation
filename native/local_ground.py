@@ -5,6 +5,7 @@ import numpy as np
 from scipy.ndimage import convolve, distance_transform_edt
 from scipy.sparse import csr_matrix
 from scipy.sparse.csgraph import connected_components
+from native.footprint_sweep import refinement_tiers
 
 
 def _gradient(count, xx, yy, xy, xz, yz):
@@ -100,7 +101,7 @@ def _wide_fit(base, rows, cols, res, gradient, delta):
     return base[rows,cols]+c, a/res, b/res, valid
 
 
-def _surface(base, xy, centre, settings, voxel_size, info):
+def _surface(base, xy, centre, settings, voxel_size, info, focus=None, trace=None):
     """Bounded second pass, prioritizing nearby uncertain cells."""
     res = settings['grid_resolution_m']
     gradient, noise, jump = _limits(settings, voxel_size)
@@ -124,12 +125,27 @@ def _surface(base, xy, centre, settings, voxel_size, info):
     wide = np.zeros_like(observed)
     rows, cols = np.nonzero(suspect)
     limit = settings['ground_refine_max_cells']
+    if trace is not None:
+        codes = np.zeros_like(base, dtype=np.uint8)
+        codes[observed] = 1
+        codes[suspect] = 2
+        trace['codes'] = codes
     info.update(small_fit_cells=int(local.sum()), refine_candidates=len(rows), huber_delta_m=delta,
                 refined_cells=min(len(rows),limit), refine_skipped=max(0,len(rows)-limit),
                 wide_fit_cells=0, recovered_cells=0)
+    if focus is not None:
+        info.update(body_candidates=0,body_refined=0,sweep_candidates=0,sweep_refined=0)
     if not len(rows):
         return height, gx, gy, wide
-    if len(rows) > limit:
+    if focus is not None:
+        position, yaw, hazard_size = focus
+        dx, dy = (xy[rows,cols]-position).T
+        tier = refinement_tiers(settings,dx,dy,yaw,hazard_size)
+        priority = np.lexsort((dx*dx+dy*dy, tier))[:limit]
+        info.update(body_candidates=int((tier==0).sum()),body_refined=int((tier[priority]==0).sum()),
+                    sweep_candidates=int((tier==1).sum()),sweep_refined=int((tier[priority]==1).sum()))
+        rows, cols = rows[priority], cols[priority]
+    elif len(rows) > limit:
         priority = np.argsort(np.linalg.norm(xy[rows,cols]-centre,axis=1), kind='stable')[:limit]
         rows, cols = rows[priority], cols[priority]
     h, dx, dy, ok = _wide_fit(base,rows,cols,res,gradient,delta)
@@ -140,6 +156,9 @@ def _surface(base, xy, centre, settings, voxel_size, info):
     selected = rows[ok], cols[ok]
     height[selected], gx[selected], gy[selected] = h[ok], dx[ok], dy[ok]
     wide[selected] = True
+    if trace is not None:
+        codes[rows,cols] = 3
+        codes[selected] = 4
     info.update(wide_fit_cells=int(ok.sum()), recovered_cells=int((ok & ~known).sum()))
     return height, gx, gy, wide
 
@@ -234,7 +253,27 @@ def nearby_floor(points, position, settings, voxel_size, previous_xy=None):
     return None
 
 
-def estimate(points, centre, anchor, settings, voxel_size):
+def refinement_status(trace, cell):
+    """Look up the actual blocked world cell without logging a whole map."""
+    if 'codes' not in trace:
+        return 'unavailable'
+    x,y = cell-trace['origin']
+    codes = trace['codes']
+    if not (0 <= y < codes.shape[0] and 0 <= x < codes.shape[1]):
+        return 'no_return'
+    return ('no_return','not_candidate','budget_skipped','rejected','accepted')[codes[y,x]]
+
+
+def _ground_coverage(points, x, y, shape, res, reliable):
+    """Bits 0..3 mark measured quadrants. Bit 4 vetoes a mixed column."""
+    half = np.floor((points[:,:2]/res)*2).astype(np.int64) & 1
+    bits = 1 << (half[:,0]+2*half[:,1])
+    coverage = np.zeros(shape, np.uint8)
+    np.bitwise_or.at(coverage, (y,x), np.where(reliable,bits,16).astype(np.uint8))
+    return coverage
+
+
+def estimate(points, centre, anchor, settings, voxel_size, *, focus=None, trace=None):
     """Return per-return Z residuals, support flags and an observed re-anchor.
 
     Only supported cells may contribute ground. A nearby plane can classify
@@ -269,7 +308,9 @@ def estimate(points, centre, anchor, settings, voxel_size):
         base = _lower_median(low, x[inside], y[inside], points[inside,2], min(voxel_size, .05))
     yy, xx = np.indices(base.shape)
     grid_xy = (origin + np.stack((xx,yy),axis=-1) + .5)*res
-    height, gx, gy, wide = _surface(base, grid_xy, centre, settings, voxel_size, info)
+    if trace is not None:
+        trace['origin'] = origin
+    height, gx, gy, wide = _surface(base, grid_xy, centre, settings, voxel_size, info, focus, trace)
     rows, cols = np.nonzero(np.isfinite(height))
     info['fit_cells'] = len(rows)
     if not len(rows):
@@ -301,6 +342,12 @@ def estimate(points, centre, anchor, settings, voxel_size):
     supported = connected[y,x]
     # Keep a second return above a lower, supported one from lifting the floor.
     residual = points[:,2] - reference
+    if trace is not None and settings.get('history_ground_review') and settings.get('use_latest_voxel_snapshot'):
+        # Never use the broad ground tolerance or extrapolation to clear risk.
+        strict = min(.05, noise, band)
+        reliable = (supported & inside & (np.abs(residual) <= strict)
+                    & (points[:,2]-low[y,x] <= strict))
+        trace['coverage'] = _ground_coverage(points,x,y,base.shape,res,reliable)
     residual[supported] = np.maximum(residual[supported],
                                      points[supported,2]-low[y[supported],x[supported]])
     info.update(state='connected', min_z_m=float(height[connected].min()),

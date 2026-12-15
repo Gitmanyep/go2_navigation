@@ -6,7 +6,56 @@ import unittest
 import numpy as np
 
 from native.obstacle_node import check_delay, remaining_ms, sweep_failure
-from native.obstacle_plan import ObstaclePreview, StreamLease
+from native.footprint_sweep import refinement_tiers
+from native.obstacle_plan import (ObstaclePreview, StreamLease, _review_complete,
+                                  _review_continues, _clean_support)
+
+
+class ObservationPolicyTests(unittest.TestCase):
+    """Scalar conditions and recorded offsets only. No maps or cloud generation."""
+    def setUp(self):
+        self.cfg=json.loads((Path(__file__).resolve().parents[1]/'config/native_obstacle_plan.json').read_text())
+
+    def test_recorded_first_blocks_get_near_field_priority(self):
+        # 232348. Recover measured yaw from the logged sample yaw and twist.
+        for dx,dy,angle,t,w,tier in (
+                (.57092,-.43910,-.51271,.8,-.8,1),
+                (.06335,.62148,1.14591,.72727,.54562,1),
+                (.87044,-.22133,-.32664,.8,-.18652,1),
+                (-.30668,.01942,-3.10463,0.,-.34730,0)):
+            self.assertEqual(int(refinement_tiers(self.cfg,dx,dy,angle-t*w,.05)),tier)
+
+    def test_evidence_requires_all_quadrants_and_clean_neighbours(self):
+        self.assertTrue(_clean_support(15,(1,3,7,15)))
+        for partial in (0,1,7,11,13,14,16,31):
+            self.assertFalse(_clean_support(partial,(15,)*4))
+        for nearby in ((),(1,1,1),(1,0,1,1),(1,1,1,31)):
+            self.assertFalse(_clean_support(15,nearby))
+
+    def test_review_requires_distinct_fresh_snapshots(self):
+        a=(1797342781.222332,1825.011967319,.05,1)
+        b=(1797342781.361665,1825.169470513,.05,2)
+        self.assertTrue(_review_continues(a,b,.5))
+        for field in range(4):
+            bad=list(b)
+            bad[field]=.1 if field==2 else a[field]
+            self.assertFalse(_review_continues(a,bad,.5))
+        self.assertFalse(_review_continues(b,a,.5))
+        self.assertFalse(_review_continues(a,b,.1))
+        self.assertFalse(_review_continues(a,(b[0]+.5,*b[1:]),1.))
+
+    def test_history_cannot_clear_by_timeout_or_stationary_repeats(self):
+        self.assertTrue(_review_complete(5,.5,.5,.10))
+        for args in ((1,30,30,2),(4,.6,.6,.25),(5,.49,.6,.2),
+                     (5,.6,.49,.2),(50,7,7,.01)):
+            self.assertFalse(_review_complete(*args))
+
+    def test_review_and_priority_switches(self):
+        for key in ('history_ground_review','ground_refine_motion_priority'):
+            self.assertTrue(self.cfg[key])
+            self.assertFalse(ObstaclePreview(dict(self.cfg,**{key:False})).s[key])
+            with self.assertRaisesRegex(ValueError,key):
+                ObstaclePreview(dict(self.cfg,**{key:1}))
 
 
 class WindowTimingTests(unittest.TestCase):

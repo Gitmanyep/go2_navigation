@@ -150,7 +150,9 @@ def main():
             error=last_input_error=kind+':'+str(exc)
             if kind=='cloud':engine.voxel_clock.invalidate(last_input_error)
             if kind=='odom':engine.pose_clock.invalidate(last_input_error)
-            if kind in ('cloud','odom'):engine.floor_samples.clear()
+            if kind in ('cloud','odom'):
+                engine.floor_samples.clear()
+                engine._break_review()
             if kind=='goal' or (kind=='direction' and engine.direction is not None):
                 engine.goal=engine.direction=None
         if kind in ('floor','goal','direction'):
@@ -161,6 +163,7 @@ def main():
     previous_send=previous_deadline=None
     previous_failure=None
     reported_rolls=0
+    reported_clears=0
     try:
         while not rospy.is_shutdown():
             with wake:
@@ -238,6 +241,10 @@ def main():
                 timing.update(roll_centre_xy=engine.area_centre.tolist(),
                               roll_source_stamp=snap['last_roll_stamp'])
                 reported_rolls=snap['roll_count']
+            if 'history_cleared_total' in snap and reported_clears!=snap['history_cleared_total']:
+                reported_clears=snap['history_cleared_total']
+                timing.update(history_cleared_total=reported_clears,
+                              cleared_indices=snap['ground_fit']['cleared_indices'])
             if link:
                 deadline=packet.get('deadline')
                 timing.update(permit=packet['reason'],requested_at=requested_at,
@@ -291,6 +298,11 @@ def main():
                 if 'refined_cells' in fit:
                     label.text+='\n9x9 %d/%d | Fit %.1f ms | P95 %.1f ms'%(
                         fit['refined_cells'],fit['refine_candidates'],fit['compute_ms'],fit['compute_p95_ms'])
+                if 'body_candidates' in fit:
+                    label.text+='\nBody %d/%d | Sweep %d/%d'%(
+                        fit['body_refined'],fit['body_candidates'],fit['sweep_refined'],fit['sweep_candidates'])
+                if settings.get('history_ground_review'):
+                    label.text+=' | Review %d | Cleared %d'%(snap['history_reviewing'],snap['history_cleared_total'])
             if snap['planned_distance_m'] is not None:
                 label.text+=' | Path end %.2f m'%snap['planned_distance_m']
             sweep=snap['sweep']
