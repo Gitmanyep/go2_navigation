@@ -78,6 +78,39 @@ def _run(layer, frames):
             _render_plan(pubs, header, size, data)
 
 
+def display_samples(source):
+    """Copy only current in-area evidence. Retained hazard cells have no live top."""
+    if source is None:
+        return None
+    xyz, ground, collision, low, inside, half = source
+    return xyz[inside & ground], xyz[inside & (collision | low)], half
+
+
+def risk_heights(snap, voxel_size):
+    """Marker centre Z only. Keep obstacle tops out of nearby floor estimates."""
+    from scipy.ndimage import maximum_filter
+    shape = snap['grid'].shape
+    samples = snap.get('display_samples')
+    if samples is None:
+        return np.full(shape, snap['floor_z'] + voxel_size*.5 + .02)
+    ground, hazards, half = samples
+    res = snap['resolution']
+    offset = np.rint(snap['origin']/res).astype(int)
+
+    def highest(points):
+        z = np.full(shape, -np.inf)
+        x, y = (np.floor(points[:,:2]/res).astype(int) - offset).T
+        keep = (x>=0) & (x<shape[1]) & (y>=0) & (y<shape[0])
+        np.maximum.at(z, (y[keep],x[keep]), points[keep,2])
+        return z
+
+    # Cover ground voxels straddling grid edges. Use the anchor only in holes.
+    floor = maximum_filter(highest(ground), size=3, mode='constant', cval=-np.inf)
+    floor[~np.isfinite(floor)] = snap['floor_z']
+    # A current obstacle gets a visible cap in its own cell, never its neighbours.
+    return np.maximum(floor, highest(hazards)) + half + .02
+
+
 def _render_plan(pubs, header, voxel_size, snap):
     import rospy
     from geometry_msgs.msg import Point
@@ -136,10 +169,13 @@ def _render_plan(pubs, header, voxel_size, snap):
     marker.lifetime=rospy.Duration.from_sec(1.)
     marker.color.a=1.;marker.action=Marker.ADD if snap['valid'] else Marker.DELETE
     if snap['valid']:
+        heights = risk_heights(snap, voxel_size)
         y,x=np.nonzero((snap['grid']>=0) | snap['uncertain'])
         for cy,cx in zip(y,x):
             xy=snap['origin']+(np.array([cx,cy])+.5)*snap['resolution']
-            marker.points.append(Point(xy[0],xy[1],snap['floor_z']+voxel_size*.5+.01))
+            risk = snap['grid'][cy,cx] >= 50 or snap['uncertain'][cy,cx]
+            z = heights[cy,cx] if risk else snap['floor_z']+voxel_size*.5+.01
+            marker.points.append(Point(xy[0],xy[1],float(z)))
             if snap['grid'][cy,cx]==100:
                 color=ColorRGBA(1.,.05,.05,1.)
             elif snap['grid'][cy,cx]==50:

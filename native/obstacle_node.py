@@ -11,7 +11,7 @@ import time
 import numpy as np
 ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT))
-from native.marker_worker import MarkerWorker, PLAN_VISUAL_FIELDS
+from native.marker_worker import MarkerWorker, PLAN_VISUAL_FIELDS, display_samples
 
 CHECK_PERIOD = .1
 MIN_CHECK_PERIOD = .05
@@ -162,6 +162,7 @@ def main():
     start=0.
     previous_send=previous_deadline=None
     previous_failure=None
+    display_source = samples = None
     reported_rolls=0
     reported_clears=0
     try:
@@ -279,8 +280,13 @@ def main():
             velocity=TwistStamped();velocity.header.frame_id=settings['body_frame'];velocity.header.stamp=header.stamp
             velocity.twist.linear.x,velocity.twist.angular.z=snap['candidate']
             pubs['candidate_velocity'].publish(velocity)
-            visuals.offer(plan_start,snap['frame'],snap['source_stamp'],engine.voxel_size,
-                          {k:snap.get(k) for k in PLAN_VISUAL_FIELDS})
+            # Prepare only after the private motion packet has been sent.
+            if engine.display_returns is not display_source:
+                display_source = engine.display_returns
+                samples = display_samples(display_source)
+            visual = {k:snap.get(k) for k in PLAN_VISUAL_FIELDS}
+            visual['display_samples'] = samples if snap['valid'] else None
+            visuals.offer(plan_start,snap['frame'],snap['source_stamp'],engine.voxel_size,visual)
             label=Marker(header=header,ns='obstacle_preview_label',type=Marker.TEXT_VIEW_FACING)
             label.pose.orientation.w=1.;label.scale.z=.12;label.color.r=label.color.g=label.color.a=1.
             if snap['pose']:
@@ -314,6 +320,8 @@ def main():
                     label.text+=' | Review %d | Cleared %d'%(snap['history_reviewing'],snap['history_cleared_total'])
             if snap['planned_distance_m'] is not None:
                 label.text+=' | Path end %.2f m'%snap['planned_distance_m']
+                if snap.get('goal_selection') == 'reachable_local':
+                    label.text+='\nLOCAL GOAL | requested cell: '+snap['requested_goal_evidence']
             sweep=snap['sweep']
             if 'mode' in sweep:
                 label.text+='\nSweep %s | %s'%(sweep['mode'],sweep['state'])

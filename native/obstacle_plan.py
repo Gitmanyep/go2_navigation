@@ -301,6 +301,7 @@ class ObstaclePreview:
         if mono is not None:
             self.reset_mono = max(self.reset_mono, mono)
         self._projection = None
+        self.display_returns = None
         self.ground = set()
         self.next_anchor = None
         self.ground_fit = dict(model=self.s['ground_model'],state='waiting_for_voxels')
@@ -678,6 +679,9 @@ class ObstaclePreview:
                 self._commit_roll(target, anchor, reach, stamp)
             self.ground_points = int((ground & in_area).sum())
             self._projection = None
+            # Display only. Keep the exact masks for this cloud, never feed
+            # rendering heights back into classification or collision checks.
+            self.display_returns = (a, ground, collision, low, in_area, half)
             self.ground = ground_cells
             self.low_returns = low_cells
             hazards = obstacles | self.low_returns
