@@ -255,11 +255,8 @@ def main():
             previous_send=sent
             # The plan packet is already sent. Never wait for the 1 Hz report
             # to persist a failure, even if it lasts for only a single check.
-            if snap['sweep'].get('full_speed_block'):
-                timing['slow_retry'] = dict(state='clear', original_hit=snap['sweep']['full_speed_block'],
-                                            checked=snap['sweep']['requested_candidate'])
-            elif 'slow_retry_state' in snap['sweep']:
-                timing['slow_retry'] = dict(state=snap['sweep']['slow_retry_state'])
+            if 'pursuit' in snap:
+                timing['pursuit'] = snap['pursuit']
             failure=sweep_failure(snap)
             failure_key=None
             if failure is not None:
@@ -300,8 +297,11 @@ def main():
                 label.text+='\nFIXED START %.2f m | assumed %d cells'%(snap['start_zone_radius_m'],snap['assumed_start_cells'])
             if snap.get('preview_start_xy') is not None:
                 label.text+='\nPREVIEW ONLY | A+B TO AUTHORIZE'
-            if snap['sweep'].get('full_speed_block'):
-                label.text+='\nSLOWER ARC | FULL SWEEP CLEAR'
+            if 'pursuit' in snap:
+                pp = snap['pursuit']
+                label.text+='\nPP %.2f m | %s | checked %d/%d'%(
+                    pp['lookahead_m'], pp['selected'] or 'STOP',
+                    len(pp['attempts']), pp['proposals'])
             if snap['start_clearance_override']:
                 label.text+='\nSTART IN CLEARANCE | ROUTE ONLY | ZERO VELOCITY'
                 label.color.g=.55

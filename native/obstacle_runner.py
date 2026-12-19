@@ -64,7 +64,7 @@ def main():
         else:
             node=spawn('planner',planner)
         if not a.no_rviz:spawn('rviz',['rviz','-d',str(ROOT/'config/native_obstacle_plan.rviz')])
-        paths=['native/obstacle_plan.py','native/local_ground.py','native/footprint_sweep.py','navigation/core.py',
+        paths=['native/obstacle_plan.py','native/pure_pursuit.py','native/local_ground.py','native/footprint_sweep.py','navigation/core.py',
                'native/obstacle_node.py','native/marker_worker.py','native/obstacle_runner.py','config/native_obstacle_plan.rviz']
         if a.remote_live:
             paths.extend(['control/plan_link.py','control/planner_handoff.py','control/remote_handoff_preview.py',

@@ -50,17 +50,67 @@ class DeparturePolicyTests(unittest.TestCase):
         self.assertEqual(packet['reason'], 'preview_waiting_for_ab')
         self.assertNotIn('twist', packet)
 
-    def test_recorded_unknown_arc_retry(self):
-        from native.obstacle_plan import retry_unknown_arc
-        # First block in obstacle_only_20261219_193703, mono 1269.055875397.
-        speed = .45366651400876457
-        hit = dict(kind='unknown', sample_s=.7333333333333334)
-        sweep = dict(state='blocked', first_block=hit)
-        self.assertTrue(retry_unknown_arc(sweep, speed))
-        self.assertFalse(retry_unknown_arc(sweep, 0.))
-        self.assertFalse(retry_unknown_arc(dict(sweep,first_block=dict(hit,sample_s=0.)),speed))
-        for kind in ('obstacle','low_return','unresolved','outside'):
-            self.assertFalse(retry_unknown_arc(dict(sweep,first_block=dict(hit,kind=kind)),speed))
+    def test_pursuit_geometry_and_limits(self):
+        from native.pure_pursuit import pursuit_geometry
+        # Scalar geometry only. No generated terrain or trajectory execution.
+        for x,y in ((.7,0.), (.4,.4), (.2,-.5), (.01,.05)):
+            angle,k,v = pursuit_geometry(x,y,.5,.8,.8)
+            self.assertAlmostEqual(angle,math.atan2(y,x))
+            self.assertAlmostEqual(k, 2*y/(x*x+y*y))
+            self.assertGreater(v,0.)
+            self.assertLessEqual(v,.5)
+            self.assertLessEqual(abs(v*k),.8+1e-12)
+            self.assertLessEqual(v*.8,math.hypot(x,y)+1e-12)
+        for x,y in ((0.,0.),(-.5,.1),(0.,.5)):
+            self.assertEqual(pursuit_geometry(x,y,.5,.8,.8)[2],0.)
+
+    def test_pursuit_from_recorded_arc_sample(self):
+        # Scalar consistency check using the two logged centres, not a map.
+        # obstacle_only_20261219_193703, plan_timing mono 1269.055875397
+        from native.pure_pursuit import _rank_arcs
+        v,w=.45366651400876457,-.6942400645975212
+        a=np.array([2.458336114883423,1.7862545251846313])
+        b=np.array([2.7810593828301786,1.7217454788260245])
+        yaw=-.4518441579194947-w*.7333333333333334
+        cfg=json.loads((ROOT/'config/native_obstacle_plan.json').read_text())
+        info,arcs=_rank_arcs(cfg,[a,b],a,yaw,np.array([[3.05,1.35]]))
+        self.assertAlmostEqual(info['curvature'],w/v)
+        np.testing.assert_allclose(info['target_xy'],b)
+        self.assertEqual(len(arcs),6)
+        self.assertTrue(all(0 < speed <= .5 and abs(rate)<=.8 for _,speed,rate in arcs))
+        json.dumps([info,arcs],allow_nan=False)
+
+    def test_ranked_check_preserves_verified_twist(self):
+        from native.pure_pursuit import _check_ranked
+        # Exercise the result selector only, with no map, ROS or robot.
+        options=[('pursuit',.45,.5),('right',.36,.04)]
+        def check(v,w,error):
+            hit = dict(kind='obstacle',sample_s=.73) if v==.45 else None
+            return dict(state='blocked' if hit else 'clear',first_block=hit,
+                        requested_candidate=[v,w]), (v,w)
+        result,visual,info=_check_ranked(options,dict(bearing_rad=.4),check,math.inf)
+        self.assertEqual(info['selected'],'right')
+        self.assertEqual(result['requested_candidate'],[.36,.04])
+        self.assertEqual(visual,(.36,.04))
+        self.assertEqual(info['attempts'][0]['block'],'obstacle')
+        json.dumps(info,allow_nan=False)
+
+    def test_ranked_check_fail_closed(self):
+        from native.pure_pursuit import _check_ranked
+        options=[('pursuit',.45,.5),('slow',.18,.2)]
+        for stamp,deadline,count in ((0.,math.inf,1),(.73,math.inf,2),(.73,0.,1)):
+            def blocked(v,w,error):
+                return dict(state='blocked',first_block=dict(kind='unknown',sample_s=stamp),
+                            requested_candidate=[v,w]), None
+            result,_,info=_check_ranked(options,dict(bearing_rad=.4),blocked,deadline)
+            self.assertEqual(result['state'],'blocked')
+            self.assertIsNone(info['selected'])
+            self.assertEqual(len(info['attempts']),count)
+        def wrong(v,w,error):
+            return dict(state='clear',first_block=None,requested_candidate=[v,-w]), None
+        result,_,info=_check_ranked(options,dict(bearing_rad=.4),wrong,math.inf)
+        self.assertEqual(result['state'],'invalid_check')
+        self.assertIsNone(info['selected'])
 
     def test_route_clearance_scalar_limits(self):
         from native.obstacle_plan import route_hazard_kernel

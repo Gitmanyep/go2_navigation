@@ -11,6 +11,7 @@ import zlib
 import numpy as np
 from scipy.ndimage import distance_transform_edt, binary_dilation, label
 from scipy.spatial.transform import Rotation
+from native.pure_pursuit import select_arc
 from native.footprint_sweep import check_sweep, initial_body_overlap
 from native.local_ground import (estimate as estimate_ground, nearby_floor,
                                  refinement_rejection, refinement_status)
@@ -166,13 +167,6 @@ def route_hazard_kernel(settings, dx, dy, voxel_size):
     radius = min(settings['robot_width_m'], settings['robot_length_m']) / 2
     return np.hypot(np.maximum(abs(dx)-half, 0.), np.maximum(abs(dy)-half, 0.)) <= (
         radius + settings['collision_margin_m'])
-
-
-def retry_unknown_arc(sweep, speed):
-    """Only shorten a moving arc before a future unobserved cell."""
-    hit = sweep.get('first_block')
-    return (speed > 0 and sweep['state'] == 'blocked' and hit is not None
-            and hit['kind'] == 'unknown' and hit['sample_s'] > 0.)
 
 
 def start_zone_contains(dx, dy, resolution, radius):
@@ -911,30 +905,18 @@ class ObstaclePreview:
             out['path'] = path
             out['planned_distance_m'] = float(np.linalg.norm(np.asarray(path[-1][:2])-pos[:2]))
             if len(path)>1:
-                delta = np.asarray(path[1][:2])-pos[:2]
-                axis = Rotation.from_quat(self.pose['quaternion']).as_matrix()[:2,0]
-                error = math.atan2(delta[1],delta[0])-math.atan2(axis[1],axis[0])
-                error = math.atan2(math.sin(error),math.cos(error))
-                speed = self.s['candidate_max_speed_mps']*math.cos(error) if abs(error)<.7 else 0.
-                rate = float(np.clip(1.6*error,-self.s['candidate_max_yaw_rps'],self.s['candidate_max_yaw_rps']))
                 if self.s.get('footprint_shape')=='rectangle':
                     sweep_start = time.monotonic()
-                    def evaluate(v, w):
+                    def evaluate(v, w, error):
                         return check_sweep(
                             self.s, pos[:2], yaw, v, w, error, self.voxel_size,
                             xy=xy, inside=inside, ground=ground, obstacle=obstacle,
                             low=low, unresolved=unresolved, declared=declared)
-                    sweep, visual = evaluate(speed, rate)
-                    if departure is None and retry_unknown_arc(sweep, speed):
-                        # Same curvature, time horizon and all collision checks.
-                        # Retain the original failure if the retry also fails.
-                        slower, alt_visual = evaluate(speed*.4, rate*.4)
-                        if slower['state']=='clear':
-                            slower['full_speed_block'] = sweep['first_block']
-                            sweep, visual = slower, alt_visual
-                            speed, rate = sweep['requested_candidate']
-                        else:
-                            sweep['slow_retry_state'] = slower['state']
+                    sweep, visual, pursuit = select_arc(
+                        self.s, path, pos[:2], yaw, xy[obstacle | uncertain], evaluate)
+                    out['pursuit'] = pursuit
+                    # Forward only the exact twist checked by the selected sweep.
+                    speed, rate = sweep.get('requested_candidate', (0.,0.))
                     sweep['compute_ms'] = (time.monotonic()-sweep_start)*1000
                     hit = sweep['first_block']
                     if hit is not None:
@@ -950,6 +932,13 @@ class ObstaclePreview:
                     if sweep['state']!='clear':
                         reason = 'sweep_'+sweep['state']
                 else:
+                    # Legacy circular preview has no motion link.
+                    delta = np.asarray(path[1][:2])-pos[:2]
+                    axis = Rotation.from_quat(self.pose['quaternion']).as_matrix()[:2,0]
+                    error = math.atan2(delta[1],delta[0])-math.atan2(axis[1],axis[0])
+                    error = math.atan2(math.sin(error),math.cos(error))
+                    speed = self.s['candidate_max_speed_mps']*math.cos(error) if abs(error)<.7 else 0.
+                    rate = float(np.clip(1.6*error,-self.s['candidate_max_yaw_rps'],self.s['candidate_max_yaw_rps']))
                     out['sweep']['state'] = 'circle_mode'
                 if 'preview_start_xy' in out:
                     if reason == 'obstacle_only_path_preview':
