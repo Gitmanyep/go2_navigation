@@ -121,6 +121,33 @@ class DeparturePolicyTests(unittest.TestCase):
             self.assertFalse(route_hazard_kernel(s,dx*1.1,dy*1.1,.1))
             self.assertTrue(route_hazard_kernel(s,dx*1.1,dy*1.1,.2))
 
+    def test_edt_penalty_decreases_toward_clearance_ridge(self):
+        from native.obstacle_plan import _soft_penalty
+        s = ObstaclePreview(json.loads((ROOT/'config/native_obstacle_plan.json').read_text())).s
+        # Scalar distances only. Hold the best neighbouring distance constant.
+        self.assertGreater(_soft_penalty(.10,.30,s),_soft_penalty(.20,.30,s))
+        self.assertGreater(_soft_penalty(.20,.30,s),_soft_penalty(.30,.30,s))
+        self.assertGreater(_soft_penalty(.20,.30,s),_soft_penalty(.20,.20,s))
+        self.assertEqual(_soft_penalty(.60,.80,s),0.)
+        self.assertEqual(_soft_penalty(.10,.30,dict(s,edt_clearance_weight=0.,
+                                                      edt_center_weight=0.)),0.)
+
+    def test_local_goal_edt_preference_is_bounded(self):
+        from native.obstacle_plan import _goal_score
+        self.assertGreater(_goal_score(3.,.1,.1), _goal_score(3.,.1,.8))
+        self.assertGreater(_goal_score(3.,.1,2.), _goal_score(2.75,.1,0.))
+        self.assertAlmostEqual(_goal_score(3.,.1,0.),2.9)
+
+    def test_edt_settings_reject_invalid_costs(self):
+        s=json.loads((ROOT/'config/native_obstacle_plan.json').read_text())
+        for key in ('edt_center_radius_m','edt_soft_range_m','edt_clearance_weight','edt_center_weight'):
+            for bad in (-.1,True,float('inf'),float('nan')):
+                with self.assertRaisesRegex(ValueError,key):
+                    ObstaclePreview(dict(s,**{key:bad}))
+        for key in ('edt_center_radius_m','edt_soft_range_m'):
+            with self.assertRaisesRegex(ValueError,key):
+                ObstaclePreview(dict(s,**{key:0.}))
+
     def test_start_zone_bounds_and_disable(self):
         s=json.loads((ROOT/'config/native_obstacle_plan.json').read_text())
         self.assertEqual(ObstaclePreview(s).start_zone_radius, .8)

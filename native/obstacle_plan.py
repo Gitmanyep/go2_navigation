@@ -9,7 +9,7 @@ import math
 import time
 import zlib
 import numpy as np
-from scipy.ndimage import distance_transform_edt, binary_dilation, label
+from scipy.ndimage import distance_transform_edt, binary_dilation, label, maximum_filter
 from scipy.spatial.transform import Rotation
 from native.pure_pursuit import select_arc
 from native.footprint_sweep import check_sweep, initial_body_overlap
@@ -58,7 +58,39 @@ def clearance_departure(grid, start, declared, inside, resolution, reach):
     return components == components[y,x]
 
 
-def astar(blocked, start, goal, budget_s, *, departure=None):
+def _soft_penalty(distance, local_peak, settings):
+    """Dimensionless cost above unit travel. Both terms vanish in open space."""
+    capped = np.minimum(distance, settings['edt_soft_range_m'])
+    near = 1. - capped / settings['edt_soft_range_m']
+    peak = np.minimum(local_peak, settings['edt_soft_range_m'])
+    deficit = np.clip((peak - capped) / settings['edt_center_radius_m'], 0., 1.)
+    return settings['edt_clearance_weight'] * near**2 + settings['edt_center_weight'] * deficit
+
+
+def route_cost_field(blocked, grid, settings):
+    """EDT to the nearest excluded cell centre, not physical body clearance.
+
+    Use the original inflated mask, including the map boundary. Unknown ground
+    stays excluded by A*, but holes in coverage are not additional walls.
+    Only usable cells can form a nearby clearance ridge.
+    """
+    res = settings['grid_resolution_m']
+    distance = distance_transform_edt(np.pad(~blocked, 1))[1:-1,1:-1]*res
+    radius = settings['edt_center_radius_m']
+    k = math.ceil(radius/res)
+    y,x = np.ogrid[-k:k+1,-k:k+1]
+    disk = (x*x+y*y)*res**2 <= radius**2 + 1e-12
+    usable = np.where(grid == 0, distance, 0.)
+    peak = maximum_filter(usable, footprint=disk, mode='constant', cval=0.)
+    return distance, _soft_penalty(distance, peak, settings)
+
+
+def _goal_score(progress, lateral, penalty):
+    # Bound the preference to 20 cm of forward progress even for tuned weights.
+    return progress - lateral - .20*np.minimum(penalty, 1.)
+
+
+def astar(blocked, start, goal, budget_s, *, departure=None, penalty=None):
     h, w = blocked.shape
     def free(c, leaving=False):
         x, y = c
@@ -68,8 +100,15 @@ def astar(blocked, start, goal, budget_s, *, departure=None):
         return [], 'start_in_collision_or_outside_test_area'
     if not free(goal):
         return [], 'goal_in_collision_or_outside_test_area'
-    q, scores, parent = [(math.dist(start, goal), 0., start)], {start: 0.}, {}
     deadline = time.monotonic()+budget_s
+    # Nonnegative penalties preserve the admissible eight-neighbour lower bound.
+    gx, gy = map(int, goal)
+    start = tuple(map(int, start))
+    diagonal_extra = math.sqrt(2.) - 1.
+    def estimate(cell):
+        dx,dy = abs(cell[0]-gx), abs(cell[1]-gy)
+        return max(dx,dy) + diagonal_extra*min(dx,dy)
+    q, scores, parent = [(estimate(start), 0., start)], {start: 0.}, {}
     while q:
         if time.monotonic() > deadline:
             return [], 'planning_timeout'
@@ -85,20 +124,27 @@ def astar(blocked, start, goal, budget_s, *, departure=None):
         # Once outside the departure cells, even a diagonal must respect
         # the original clearance. The destination always uses the strict map.
         leaving = departure is not None and departure[y,x]
+        base = float(penalty[y,x]) if penalty is not None else 0.
         for dx, dy in ((1,0),(-1,0),(0,1),(0,-1),(1,1),(1,-1),(-1,1),(-1,-1)):
             child = (x+dx, y+dy)
             # Both side cells must be free: a diagonal must not cut a corner.
-            if not (free(child,leaving) and free((x+dx,y),leaving) and free((x,y+dy),leaving)):
+            if not free(child,leaving):
                 continue
-            score = cost+math.hypot(dx, dy)
+            if dx and dy and not (free((x+dx,y),leaving) and free((x,y+dy),leaving)):
+                continue
+            step = math.hypot(dx,dy)
+            if penalty is not None:
+                # Trapezoidal integration weights both ends and both move lengths.
+                step *= 1. + .5*(base + float(penalty[y+dy,x+dx]))
+            score = cost+step
             if score < scores.get(child, math.inf):
                 scores[child], parent[child] = score, node
-                heapq.heappush(q, (score+math.dist(child,goal), score, child))
+                heapq.heappush(q, (score+estimate(child), score, child))
     return [], 'no_collision_free_route'
 
 
 def reachable_direction_goal(grid, start, origin, resolution, position, axis, horizon, budget_s,
-                             *, ground=None, departure=None):
+                             *, ground=None, departure=None, penalty=None):
     """Pick an observed forward cell in the start's four-connected free region."""
     h,w=grid.shape;x,y=start
     free = grid==0
@@ -116,11 +162,13 @@ def reachable_direction_goal(grid, start, origin, resolution, position, axis, ho
     if ground is not None:
         mask &= ground[yy,xx]
     if not np.any(mask):return [],None,'no_reachable_forward_goal'
-    indices=np.flatnonzero(mask);i=indices[np.argmax(progress[mask]-lateral[mask])]
+    indices=np.flatnonzero(mask)
+    extra = 0. if penalty is None else penalty[yy[mask],xx[mask]]
+    i=indices[np.argmax(_goal_score(progress[mask], lateral[mask], extra))]
     goal=(int(xx[i]),int(yy[i]))
     remaining=budget_s-(time.monotonic()-started)
     if remaining<=0:return [],None,'planning_timeout'
-    route,reason=astar(grid!=0,start,goal,remaining,departure=departure)
+    route,reason=astar(grid!=0,start,goal,remaining,departure=departure,penalty=penalty)
     return route,goal if route else None,reason
 
 
@@ -176,6 +224,14 @@ def start_zone_contains(dx, dy, resolution, radius):
 
 
 def settings_check(s):
+    for key,default,limit in (('edt_soft_range_m',.55,2.),('edt_center_radius_m',.20,.50)):
+        value = s.setdefault(key,default)
+        if type(value) not in (float,int) or not 0 < value <= limit:
+            raise ValueError('invalid_setting:'+key)
+    for key,default in (('edt_clearance_weight',.45),('edt_center_weight',.60)):
+        value = s.setdefault(key,default)
+        if type(value) not in (float,int) or not 0 <= value <= 2.:
+            raise ValueError('invalid_setting:'+key)
     for name in ('ground_refine_motion_priority','history_ground_review'):
         if type(s.setdefault(name, False)) is not bool:
             raise ValueError('invalid_setting:'+name)
@@ -878,12 +934,17 @@ class ObstaclePreview:
         departure = clearance_departure(grid, start, clearance_start, inside, res, reach)
         if departure is not None:
             out.update(start_clearance_override=True, start_clearance_cells=int(departure.sum()))
+        # One field per goal check. Never modify the hard mask, departure
+        # permission, ground support requirement or sweep evidence.
+        edt_start = time.monotonic()
+        edt, penalty = route_cost_field(blocked, grid, self.s)
+        out['edt'] = dict(compute_ms=round((time.monotonic()-edt_start)*1000, 3))
         # A declared start is a departure exception, never a destination.
         if out['requested_goal_evidence']=='assumed_start':
             route, reason = [], 'goal_ground_unobserved'
         else:
             route, reason = astar((grid!=0), start, goal, self.s['planning_budget_s'],
-                                  departure=departure)
+                                  departure=departure, penalty=penalty)
         if self.direction is not None:
             out['desired_goal'] = target.tolist()
             out['goal_selection'] = 'desired'
@@ -892,7 +953,7 @@ class ObstaclePreview:
                     grid,start,origin,res,pos[:2],axis/norm,
                     min(norm,self.s['goal_distance_m']) if self.latch_direction_goal else self.s['goal_distance_m'],
                     self.s['planning_budget_s'],
-                    ground=ground, departure=departure)
+                    ground=ground, departure=departure, penalty=penalty)
                 if local_goal is not None:
                     goal=local_goal
                     out['goal']=(origin+(np.asarray(goal)+.5)*res).tolist()
@@ -901,6 +962,10 @@ class ObstaclePreview:
                     out['goal']=None
                     out['goal_selection']='none'
         if route:
+            rx, ry = np.asarray(route, dtype=int).T
+            out['edt'].update(min_distance_m=float(edt[ry,rx].min()),
+                              goal_distance_m=float(edt[ry[-1],rx[-1]]),
+                              mean_penalty=float(penalty[ry,rx].mean()))
             path = [list(origin+(np.asarray(c)+.5)*res)+[self.floor_z+self.voxel_size*.5+.04] for c in route]
             out['path'] = path
             out['planned_distance_m'] = float(np.linalg.norm(np.asarray(path[-1][:2])-pos[:2]))

@@ -255,6 +255,8 @@ def main():
             previous_send=sent
             # The plan packet is already sent. Never wait for the 1 Hz report
             # to persist a failure, even if it lasts for only a single check.
+            if 'edt' in snap:
+                timing['edt'] = snap['edt']
             if 'pursuit' in snap:
                 timing['pursuit'] = snap['pursuit']
             failure=sweep_failure(snap)
@@ -320,6 +322,8 @@ def main():
                     label.text+=' | Review %d | Cleared %d'%(snap['history_reviewing'],snap['history_cleared_total'])
             if snap['planned_distance_m'] is not None:
                 label.text+=' | Path end %.2f m'%snap['planned_distance_m']
+                if 'min_distance_m' in snap.get('edt', {}):
+                    label.text+=' | EDT min %.2f m'%snap['edt']['min_distance_m']
                 if snap.get('goal_selection') == 'reachable_local':
                     label.text+='\nLOCAL GOAL | requested cell: '+snap['requested_goal_evidence']
             sweep=snap['sweep']
