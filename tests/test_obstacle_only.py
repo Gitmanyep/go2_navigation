@@ -42,6 +42,35 @@ class DeparturePolicyTests(unittest.TestCase):
         engine.set_floor(.002000093460083008,'odom',old)
         self.assertEqual(engine.zone_error,'floor_changed_reconfirm_start')
 
+    def test_preview_packet_cannot_authorize(self):
+        from control.plan_link import plan_packet
+        snap = dict(preview_start_xy=[2.3937,1.7680], valid=True,
+                    reason='obstacle_only_path_preview')
+        packet = plan_packet(None, snap, 1267.57, None)
+        self.assertEqual(packet['reason'], 'preview_waiting_for_ab')
+        self.assertNotIn('twist', packet)
+
+    def test_recorded_unknown_arc_retry(self):
+        from native.obstacle_plan import retry_unknown_arc
+        # First block in obstacle_only_20261219_193703, mono 1269.055875397.
+        speed = .45366651400876457
+        hit = dict(kind='unknown', sample_s=.7333333333333334)
+        sweep = dict(state='blocked', first_block=hit)
+        self.assertTrue(retry_unknown_arc(sweep, speed))
+        self.assertFalse(retry_unknown_arc(sweep, 0.))
+        self.assertFalse(retry_unknown_arc(dict(sweep,first_block=dict(hit,sample_s=0.)),speed))
+        for kind in ('obstacle','low_return','unresolved','outside'):
+            self.assertFalse(retry_unknown_arc(dict(sweep,first_block=dict(hit,kind=kind)),speed))
+
+    def test_route_clearance_scalar_limits(self):
+        from native.obstacle_plan import route_hazard_kernel
+        s=json.loads((ROOT/'config/native_obstacle_plan.json').read_text())
+        # Along an axis: .18 half-width + .05 margin + .10 cell and voxel.
+        for dx,dy in ((.32,0.),(0.,-.32)):
+            self.assertTrue(route_hazard_kernel(s,dx,dy,.1))
+            self.assertFalse(route_hazard_kernel(s,dx*1.1,dy*1.1,.1))
+            self.assertTrue(route_hazard_kernel(s,dx*1.1,dy*1.1,.2))
+
     def test_start_zone_bounds_and_disable(self):
         s=json.loads((ROOT/'config/native_obstacle_plan.json').read_text())
         self.assertEqual(ObstaclePreview(s).start_zone_radius, .8)

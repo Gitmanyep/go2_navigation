@@ -156,6 +156,25 @@ def route_diagnostics(grid, start, goal, origin, resolution, *, departure=None):
     return result
 
 
+def route_hazard_kernel(settings, dx, dy, voxel_size):
+    """Necessary clearance for a route centre, not permission to move.
+
+    The inscribed disk fits inside the body at every heading. Compute distance
+    to the cell plus voxel square instead of padding every axis by its diagonal.
+    """
+    half = (settings['grid_resolution_m'] + voxel_size) / 2
+    radius = min(settings['robot_width_m'], settings['robot_length_m']) / 2
+    return np.hypot(np.maximum(abs(dx)-half, 0.), np.maximum(abs(dy)-half, 0.)) <= (
+        radius + settings['collision_margin_m'])
+
+
+def retry_unknown_arc(sweep, speed):
+    """Only shorten a moving arc before a future unobserved cell."""
+    hit = sweep.get('first_block')
+    return (speed > 0 and sweep['state'] == 'blocked' and hit is not None
+            and hit['kind'] == 'unknown' and hit['sample_s'] > 0.)
+
+
 def start_zone_contains(dx, dy, resolution, radius):
     """The entire cell, including its farthest corner, must be confirmed."""
     half = resolution / 2
@@ -764,8 +783,13 @@ class ObstaclePreview:
             ky,kx=np.mgrid[-k:k+1,-k:k+1]
             bx=(kx*math.cos(yaw)+ky*math.sin(yaw))*res
             by=(-kx*math.sin(yaw)+ky*math.cos(yaw))*res
-            kernel=(abs(bx)<=length)&(abs(by)<=width)
-            blocked=binary_dilation(occupied_or_outside,structure=kernel,border_value=1)
+            # Keep the original rectangular boundary exclusion. A* must not
+            # impose today's yaw on every future point along a turning route.
+            boundary=(abs(bx)<=length)&(abs(by)<=width)
+            kernel=route_hazard_kernel(self.s,kx*res,ky*res,self.voxel_size)
+            blocked=binary_dilation(obstacle | uncertain,structure=kernel)
+            blocked |= binary_dilation(~inside,structure=boundary,border_value=1)
+            margin=min(self.s['robot_length_m'],self.s['robot_width_m'])/2+extra
         else:
             clearance = distance_transform_edt(np.pad(~occupied_or_outside,1))[1:-1,1:-1]*res
             blocked = clearance <= margin
@@ -784,10 +808,16 @@ class ObstaclePreview:
             by=-dx*math.sin(yaw)+dy*math.cos(yaw)
             clearance_start |= (abs(bx)<=self.s['robot_length_m']/2)&(abs(by)<=self.s['robot_width_m']/2)
         if self.start_zone_radius:
-            # Never fall back to a moving footprint after leaving the circle.
+            # This tentative centre exists only in this snapshot. Never move
+            # the real circle or substitute a preview for a failed A+B press.
             declared = np.zeros_like(inside)
-            if self.start_zone_centre is not None:
-                cx, cy = self.start_zone_centre
+            centre = self.start_zone_centre
+            if (self.remote_start and self.zone_press is None and centre is None
+                    and self.direction is not None and mono <= self.direction[1]):
+                centre = pos[:2]
+                out['preview_start_xy'] = centre.tolist()
+            if centre is not None:
+                cx, cy = centre
                 declared = start_zone_contains(xy[:,:,0]-cx, xy[:,:,1]-cy, res, self.start_zone_radius)
                 declared &= inside & ~obstacle & ~uncertain
         elif rectangular_start:
@@ -885,10 +915,22 @@ class ObstaclePreview:
                 rate = float(np.clip(1.6*error,-self.s['candidate_max_yaw_rps'],self.s['candidate_max_yaw_rps']))
                 if self.s.get('footprint_shape')=='rectangle':
                     sweep_start = time.monotonic()
-                    sweep, visual = check_sweep(
-                        self.s, pos[:2], yaw, speed, rate, error, self.voxel_size,
-                        xy=xy, inside=inside, ground=ground, obstacle=obstacle,
-                        low=low, unresolved=unresolved, declared=declared)
+                    def evaluate(v, w):
+                        return check_sweep(
+                            self.s, pos[:2], yaw, v, w, error, self.voxel_size,
+                            xy=xy, inside=inside, ground=ground, obstacle=obstacle,
+                            low=low, unresolved=unresolved, declared=declared)
+                    sweep, visual = evaluate(speed, rate)
+                    if departure is None and retry_unknown_arc(sweep, speed):
+                        # Same curvature, time horizon and all collision checks.
+                        # Retain the original failure if the retry also fails.
+                        slower, alt_visual = evaluate(speed*.4, rate*.4)
+                        if slower['state']=='clear':
+                            slower['full_speed_block'] = sweep['first_block']
+                            sweep, visual = slower, alt_visual
+                            speed, rate = sweep['requested_candidate']
+                        else:
+                            sweep['slow_retry_state'] = slower['state']
                     sweep['compute_ms'] = (time.monotonic()-sweep_start)*1000
                     hit = sweep['first_block']
                     if hit is not None:
@@ -905,7 +947,10 @@ class ObstaclePreview:
                         reason = 'sweep_'+sweep['state']
                 else:
                     out['sweep']['state'] = 'circle_mode'
-                if departure is None and out['sweep']['state'] in ('clear','circle_mode'):
+                if 'preview_start_xy' in out:
+                    if reason == 'obstacle_only_path_preview':
+                        reason = 'preview_waiting_for_ab'
+                elif departure is None and out['sweep']['state'] in ('clear','circle_mode'):
                     out['candidate'] = [speed, rate]
                 elif departure is not None and reason=='obstacle_only_path_preview':
                     reason = 'start_clearance_route_only'

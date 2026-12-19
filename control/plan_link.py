@@ -23,6 +23,8 @@ def plan_packet(engine, snap, started, input_error):
     packet = dict(started=started, reason=reason)
     if input_error:
         return dict(packet, reason=input_error)
+    if snap.get('preview_start_xy') is not None:
+        return dict(packet, reason='preview_waiting_for_ab')
     if not snap['valid'] or reason != 'obstacle_only_path_preview':
         return packet
     sweep = snap['sweep']
