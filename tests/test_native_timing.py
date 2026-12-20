@@ -3,13 +3,14 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 
-from native.obstacle_node import direction_receipt, check_delay, remaining_ms, sweep_failure
+from native.obstacle_node import encode_plan, refresh_delay, direction_receipt, check_delay, remaining_ms, sweep_failure
 from native.footprint_sweep import refinement_tiers
 from native.obstacle_plan import (ObstaclePreview, StreamLease, _review_complete,
-                                  _review_continues, _clean_support)
+                                  _review_continues, _clean_support, _reclassified)
 
 
 class ObservationPolicyTests(unittest.TestCase):
@@ -159,6 +160,34 @@ class NavigationTimingTests(unittest.TestCase):
     def test_no_block_record_when_unchecked_or_clear(self):
         for state in ('not_checked','circle_mode','clear'):
             self.assertIsNone(sweep_failure(dict(sweep=dict(state=state))))
+
+    def test_223106_expired_packet_is_not_ready(self):
+        packet=dict(started=537.510558222,deadline=537.5466686499082,
+                    requested_at=None,reason='ready')
+        with patch('native.obstacle_node.time.monotonic',return_value=537.546744216):
+            outgoing, data=encode_plan(packet)
+        self.assertEqual(json.loads(data),outgoing)
+        self.assertEqual(outgoing['reason'],'native_input_timeout')
+        self.assertNotIn('deadline',outgoing)
+        self.assertNotIn('twist',outgoing)
+        with patch('native.obstacle_node.time.monotonic',return_value=537.510558222):
+            self.assertEqual(encode_plan(packet)[0],packet)
+
+    def test_223106_wait_bounded_by_previous_map(self):
+        now,end=526.74915956,526.770985989
+        self.assertAlmostEqual(refresh_delay(now,end,end,.03513,False),end-now)
+        for previous,urgent in [(None,False),(now,False),(end,True)]:
+            self.assertEqual(refresh_delay(now,end,previous,.03513,urgent),0.)
+        self.assertEqual(refresh_delay(now,end,end,.01,False),0.)
+        self.assertEqual(refresh_delay(end,end,end,.03513,False),0.)
+
+    def test_mixed_history_requires_all_return_ids_at_same_resolution(self):
+        required=(.05,{'a','b'})
+        self.assertFalse(_reclassified(required,{'floor'},.05))
+        self.assertFalse(_reclassified(required,{'a'},.05))
+        self.assertFalse(_reclassified(required,{'a','b'},.1))
+        self.assertFalse(_reclassified((None,set()),set(),.05))
+        self.assertTrue(_reclassified(required,{'a','b'},.05))
 
     def test_queue_time_is_charged_once(self):
         # 201810 timing window. Age includes local waiting, even if the

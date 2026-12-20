@@ -62,6 +62,26 @@ def check_delay(start, now, latest, events):
     return max(0.,start+(MIN_CHECK_PERIOD if urgent else CHECK_PERIOD)-now)
 
 
+def refresh_delay(now, deadline, previous, cost, urgent):
+    """Do not start a redundant search that cannot outlive the active map.
+    Only wait for an in-flight replacement; never wait past the old permit.
+    """
+    left = deadline-now
+    if urgent or previous is None or previous < deadline or not 0 < left <= cost:
+        return 0.
+    return left
+
+
+def encode_plan(packet):
+    """Serialize first, then check the remaining lease immediately before send."""
+    data = json.dumps(packet,allow_nan=False).encode()
+    if packet['reason']=='ready' and time.monotonic() >= packet['deadline']:
+        packet = dict(started=packet['started'], requested_at=packet['requested_at'],
+                      reason='native_input_timeout')
+        data = json.dumps(packet,allow_nan=False).encode()
+    return packet, data
+
+
 def main():
     import rospy
     from native.obstacle_plan import ObstaclePreview
@@ -121,6 +141,7 @@ def main():
     fitter=ThreadPoolExecutor(max_workers=1,thread_name_prefix='ground') if link else None
     pending=None
     fit_start=None
+    check_cost=0.
 
     def fit_done(_):
         with wake:
@@ -195,14 +216,19 @@ def main():
                 # A new cloud or operator input can advance the next check.
                 # Odom alone is sampled at 10 Hz. Never catch up missed ticks.
                 while not rospy.is_shutdown():
+                    now=time.monotonic()
                     if pending is not None and pending.done():break
-                    delay=check_delay(start,time.monotonic(),latest,events)
+                    if fitter and pending is None and 'cloud' in latest:break
+                    delay=check_delay(start,now,latest,events)
+                    if pending is not None and delay<=0:
+                        delay=refresh_delay(now,engine.voxel_clock.deadline,previous_deadline,
+                                            check_cost,events or 'direction' in latest)
                     if delay<=0:break
                     wake.wait(delay)
                 if rospy.is_shutdown():break
                 start=time.monotonic()
                 batch=dict(latest);latest.clear();commands=list(events);events.clear();dropped=dict(drops)
-                if pending is not None and 'cloud' in batch:
+                if pending is not None and not pending.done() and 'cloud' in batch:
                     latest['cloud']=batch.pop('cloud')
             last_input_error=None
             for k in ('odom','metadata'):
@@ -210,9 +236,20 @@ def main():
             for e in commands:
                 if e[0]=='floor':input_one(e)
             map_ms=None
+            stages={}
             if pending is not None and pending.done():
                 try:
-                    engine.commit_cloud(pending.result(),time.monotonic())
+                    update=pending.result()
+                    commit_start=time.monotonic()
+                    accepted=engine.commit_cloud(update,commit_start)
+                    if not accepted:
+                        last_input_error=last_input_error or engine.last_error or 'native_input_timeout'
+                    stages=dict(cloud_queue_ms=remaining_ms(fit_start,update.mono),
+                                cloud_prepare_ms=remaining_ms(update.fit_started,fit_start),
+                                cloud_worker_ms=remaining_ms(update.fit_finished,update.fit_started),
+                                cloud_wait_ms=remaining_ms(commit_start,update.fit_finished),
+                                cloud_commit_ms=remaining_ms(time.monotonic(),commit_start),
+                                source_lag_ms=remaining_ms(update.mono+update.clock.timeout,update.clock.deadline))
                 except (ValueError,KeyError,TypeError) as exc:
                     engine._reject_cloud(exc)
                     last_input_error='cloud:'+str(exc)
@@ -258,6 +295,8 @@ def main():
             plan_start=time.monotonic()
             snap=engine.snapshot(plan_start)
             computed=time.monotonic()
+            if 'search_ms' in snap:
+                check_cost=min(MIN_CHECK_PERIOD,computed-plan_start)
             if link:
                 packet=plan_packet(engine,snap,plan_start,last_input_error or engine.zone_error)
                 # A completed replacement takes priority over a positive
@@ -265,7 +304,8 @@ def main():
                 if packet['reason']=='ready' and pending is not None and pending.done():
                     continue
                 packet['requested_at']=requested_at
-                link.send(json.dumps(packet,allow_nan=False).encode())
+                packet,data=encode_plan(packet)
+                link.send(data)
                 sent=time.monotonic()
                 snap.update(handoff=control_status,plan_permit=packet['reason'],requested_at=requested_at)
             else:
@@ -278,6 +318,7 @@ def main():
                         pose_left_ms=remaining_ms(engine.pose_clock.deadline,sent),
                         voxel_left_ms=remaining_ms(engine.voxel_clock.deadline,sent),
                         direction_left_ms=remaining_ms(engine.direction[1],sent) if engine.direction is not None else None)
+            timing.update(stages)
             if reported_rolls!=snap['roll_count']:
                 timing.update(roll_centre_xy=engine.area_centre.tolist(),
                               roll_source_stamp=snap['last_roll_stamp'])
@@ -285,7 +326,7 @@ def main():
             if 'history_cleared_total' in snap and reported_clears!=snap['history_cleared_total']:
                 reported_clears=snap['history_cleared_total']
                 timing.update(history_cleared_total=reported_clears,
-                              cleared_indices=snap['ground_fit']['cleared_indices'])
+                              cleared_indices=snap['ground_fit'].get('cleared_indices',[]))
             if link:
                 deadline=packet.get('deadline')
                 timing.update(permit=packet['reason'],requested_at=requested_at,

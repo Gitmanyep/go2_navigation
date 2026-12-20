@@ -316,6 +316,29 @@ def _clean_support(centre, neighbours):
     return centre == 15 and len(neighbours)==4 and all(0 < value < 16 for value in neighbours)
 
 
+def _reclassified(required, observed, size):
+    """An unchanged floor below a disappeared elevated return is insufficient."""
+    return bool(required and required[0] == size and required[1]
+                and required[1].issubset(observed))
+
+
+def _column_returns(points, cells, resolution):
+    """Index exact occupied XYZ returns only for the sparse columns of interest."""
+    if not cells:
+        return {}
+    keys = np.asarray(list(cells), dtype=int)
+    lo, hi = keys.min(axis=0), keys.max(axis=0)
+    mask = np.zeros(tuple(hi-lo+1), dtype=bool)
+    mask[tuple((keys-lo).T)] = True
+    xy = np.floor(points[:,:2]/resolution).astype(int)
+    x,y = (xy-lo).T
+    valid = np.flatnonzero((x>=0)&(y>=0)&(x<mask.shape[0])&(y<mask.shape[1]))
+    found = {}
+    for i in valid[mask[x[valid],y[valid]]]:
+        found.setdefault(tuple(xy[i]),set()).add(tuple(points[i]))
+    return found
+
+
 def _clean_cross(coverage, x, y):
     if not (0 < x < coverage.shape[1]-1 and 0 < y < coverage.shape[0]-1):
         return False
@@ -343,6 +366,7 @@ class _CloudUpdate:
     measured_size: object
 
     def fit(self, a):
+        self.fit_started = time.monotonic()
         self.fit_trace = {}
         self.next_anchor = None
         # Use the current resolution for Z classification. Retain the
@@ -398,6 +422,7 @@ class _CloudUpdate:
         self.reach = reach
         self.ground_points = int((ground & in_area).sum())
         self.display_returns = (a, ground, collision, low, in_area, half)
+        self.fit_finished = time.monotonic()
         return self
 
 
@@ -456,6 +481,7 @@ class ObstaclePreview:
         if not keep_hazards:
             self.hazard_stamps = {}
             self.reviewable = set()
+            self.mixed_columns = {}
             self.voxel_size = self.s['voxel_size_m']
             self.current_voxel_size = self.voxel_size
             self.voxel_size_verified = False
@@ -464,21 +490,36 @@ class ObstaclePreview:
 
     def _break_review(self):
         self.review_progress = {}
+        self.review_block = {}
         self.review_sample = self.previous_review = None
 
     def _prepare_review(self, points, stamp, mono, hazards, size):
         coverage = self.fit_trace.get('coverage')
         self.reviewable.difference_update(hazards)
-        if (coverage is None or size is None or not self.voxel_size_verified or
+        if (size is None or not self.voxel_size_verified or
                 self.current_voxel_size > self.s['grid_resolution_m']*.5+1e-6):
             self._break_review()
             return
-        ox,oy = self.fit_trace['origin']
-        # If all quadrants already had floor alongside the hazard, continued
-        # visibility of that same floor is not new evidence of disappearance.
-        for x,y in hazards:
-            if (int(coverage[y-oy,x-ox]) & 15) != 15:
-                self.reviewable.add((x,y))
+        ox,oy = self.fit_trace.get('origin',(0,0))
+        # Keep the existing clean-cross policy for newly exposed ground.
+        # Mixed columns also enter review, but need positive evidence at
+        # every formerly hazardous XYZ, not just the floor underneath.
+        mixed = {cell for cell in hazards if coverage is None or cell in self.mixed_columns
+                 or (int(coverage[cell[1]-oy,cell[0]-ox]) & 15) == 15}
+        if mixed:
+            _, _, collision, low, _, _ = self.display_returns
+            returns = _column_returns(points[collision | low], mixed, self.s['grid_resolution_m'])
+            for cell in mixed:
+                old_size, old = self.mixed_columns.get(cell,(size,set()))
+                required = old | returns.get(cell,set())
+                # Bound retained evidence. Overflow or a resolution change
+                # requires a new map, never silently discard a hazard.
+                self.mixed_columns[cell] = ((size,required) if old_size==size
+                                            and 0 < len(required)<=64 else (None,set()))
+        self.reviewable.update(hazards)
+        if coverage is None:
+            self._break_review()
+            return
         if self.review_sample is not None:
             self._break_review()  # an intervening cloud was never validated
         if self.reviewable:
@@ -503,10 +544,21 @@ class ObstaclePreview:
         ox,oy = self.fit_trace['origin']
         progress = {}
         cleared = []
-        for cell in self.reviewable.intersection(self.ground):
+        self.review_block = {}
+        candidates = self.reviewable.intersection(self.ground)
+        mixed = candidates.intersection(self.mixed_columns) - self.obstacles - self.low_returns
+        observed = {}
+        if mixed:
+            points, ground, _, _, inside, _ = self.display_returns
+            observed = _column_returns(points[ground & inside], mixed, self.s['grid_resolution_m'])
+        for cell in candidates:
             if cell in self.obstacles or cell in self.low_returns:
                 continue
             if not _clean_cross(coverage,cell[0]-ox,cell[1]-oy):
+                continue
+            if cell in self.mixed_columns and not _reclassified(
+                    self.mixed_columns[cell],observed.get(cell,set()),self.current_voxel_size):
+                self.review_block[cell] = 'previous_xyz_not_reclassified'
                 continue
             count, start, received, origin = self.review_progress.get(cell, (0,stamp,mono,pos))
             if _review_complete(count+1,stamp-start,mono-received,math.dist(origin,pos)):
@@ -516,6 +568,7 @@ class ObstaclePreview:
         for cell in cleared:
             del self.hazard_stamps[cell]
             self.reviewable.remove(cell)
+            self.mixed_columns.pop(cell,None)
         self.history_cleared += len(cleared)
         self.review_progress = progress
         self.ground_fit.update(history_reviewing=len(progress),history_cleared=len(cleared),
@@ -675,6 +728,7 @@ class ObstaclePreview:
             if math.hypot((cell[0]+.5)*res-cx, (cell[1]+.5)*res-cy) <= limit}
         self.obstacles.intersection_update(self.hazard_stamps)
         self.reviewable.intersection_update(self.hazard_stamps)
+        self.mixed_columns = {k:v for k,v in self.mixed_columns.items() if k in self.hazard_stamps}
         self.area_centre = centre.copy()
         self.floor_pose = target.copy()
         self.ground_anchor = anchor
@@ -1090,6 +1144,11 @@ class ObstaclePreview:
                         if hit['kind']=='unresolved':
                             hit['history_reviewable'] = cell in self.reviewable
                             hit['history_frames'] = self.review_progress.get(cell,(0,))[0]
+                            hit['history_mixed'] = cell in self.mixed_columns
+                            hit['history_reason'] = self.review_block.get(cell,
+                                'confirming' if hit['history_frames'] else
+                                'insufficient_support_or_continuity' if cell in self.reviewable else
+                                'missing_review_evidence')
                     out.update(sweep=sweep, sweep_visual=visual)
                     if sweep['state']!='clear':
                         reason = 'sweep_'+sweep['state']
