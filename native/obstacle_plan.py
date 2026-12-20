@@ -87,6 +87,22 @@ def route_cost_field(blocked, grid, settings):
     return distance, _soft_penalty(distance, peak, settings)
 
 
+def _direction_cost(lateral_m, weight):
+    # Saturate beyond half a metre. A necessary detour stays affordable.
+    return weight * np.minimum(np.abs(lateral_m) / .50, 1.)
+
+
+def route_metrics(route, penalty, res):
+    """Integrate the same endpoint costs as A*, in metre equivalents."""
+    if not route:
+        return None
+    cells = np.asarray(route,dtype=int)
+    prices = penalty[cells[:,1],cells[:,0]]
+    steps = np.linalg.norm(np.diff(cells,axis=0),axis=1)*res
+    return dict(length_m=round(float(steps.sum()),4),
+                cost_m=round(float(steps @ (1.+.5*(prices[:-1]+prices[1:]))),4))
+
+
 def _goal_score(progress, lateral, penalty):
     # Bound the preference to 20 cm of forward progress even for tuned weights.
     return progress - lateral - .20*np.minimum(penalty, 1.)
@@ -238,11 +254,11 @@ def start_zone_contains(dx, dy, resolution, radius):
 
 
 def settings_check(s):
-    for key,default,limit in (('edt_soft_range_m',.55,2.),('edt_center_radius_m',.20,.50)):
+    for key,default,limit in (('edt_soft_range_m',.30,2.),('edt_center_radius_m',.20,.50)):
         value = s.setdefault(key,default)
         if type(value) not in (float,int) or not 0 < value <= limit:
             raise ValueError('invalid_setting:'+key)
-    for key,default in (('edt_clearance_weight',.45),('edt_center_weight',.60)):
+    for key,default in (('edt_clearance_weight',.045),('edt_center_weight',.055),('route_direction_weight',.06)):
         value = s.setdefault(key,default)
         if type(value) not in (float,int) or not 0 <= value <= 2.:
             raise ValueError('invalid_setting:'+key)
@@ -919,6 +935,7 @@ class ObstaclePreview:
         return layers
 
     def snapshot(self, mono):
+        self.corridor_sample = None
         started = time.monotonic()
         res, radius = self.s['grid_resolution_m'], self.s['preview_radius_m']
         n = 2*math.ceil(radius/res)+1
@@ -1077,6 +1094,12 @@ class ObstaclePreview:
         # permission, ground support requirement or sweep evidence.
         edt_start = time.monotonic()
         edt, penalty = route_cost_field(blocked, grid, self.s)
+        heading = target-pos[:2]
+        heading_length = np.linalg.norm(heading)
+        if heading_length > res:
+            ux,uy = heading/heading_length
+            lateral = (xy[:,:,0]-pos[0])*uy - (xy[:,:,1]-pos[1])*ux
+            penalty = penalty + _direction_cost(lateral,self.s['route_direction_weight'])
         out['edt'] = dict(compute_ms=round((time.monotonic()-edt_start)*1000, 3))
         search_start = time.monotonic()
         components = None
@@ -1111,6 +1134,12 @@ class ObstaclePreview:
                 else:
                     out['goal']=None
                     out['goal_selection']='none'
+        out['route_metrics'] = route_metrics(route,penalty,res)
+        # Consumer is isolated from planning. All arrays belong to this snapshot.
+        self.corridor_sample = dict(start=tuple(map(int,start)), goal=tuple(map(int,goal)),
+            penalty=penalty, departure=departure, selected=out['route_metrics'],
+            selection=out.get('goal_selection','desired'), requested_xy=target.tolist(),
+            low=low, unresolved=unresolved, inside=inside)
         out['search_ms'] = round(1000*(time.monotonic()-search_start), 2)
         if route:
             rx, ry = np.asarray(route, dtype=int).T

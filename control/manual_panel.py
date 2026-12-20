@@ -138,7 +138,7 @@ class SessionLog:
         self.save()
         self.stream.close()
 
-def real_client(iface, emit=lambda *args, **kwargs: None):
+def real_client(iface, emit=lambda *args, **kwargs: None, *, preview_on_mode_failure=False):
     # Called only by an explicit --live invocation. No posture, mode or avoidance changes.
     from unitree_sdk2py.core.channel import ChannelFactoryInitialize
     from unitree_sdk2py.comm.motion_switcher.motion_switcher_client import MotionSwitcherClient
@@ -146,12 +146,16 @@ def real_client(iface, emit=lambda *args, **kwargs: None):
     from unitree_sdk2py.go2.obstacles_avoid.obstacles_avoid_client import ObstaclesAvoidClient
     from unitree_sdk2py.core.channel import ChannelSubscriber
     from unitree_sdk2py.idl.unitree_go.msg.dds_ import SportModeState_
-    from factory_backend import FactoryVelocityClient, StateFeedback
+    from factory_backend import FactoryVelocityClient, StateFeedback, ModeUnconfirmed, require_mcf
     ChannelFactoryInitialize(0,iface)
     switch=MotionSwitcherClient();switch.SetTimeout(1.);switch.Init()
-    code,mode=switch.CheckMode()
-    if code!=0 or not isinstance(mode,dict) or mode.get('name')!='mcf':
-        raise RuntimeError('原厂 mcf 控制模式未确认：%r %r'%(code,mode))
+    try:
+        mode=require_mcf(switch.CheckMode)
+    except ModeUnconfirmed as exc:
+        if not preview_on_mode_failure:
+            raise
+        # Read-only initialization may continue. arm() always checks again.
+        mode=dict(name=None, error=str(exc))
     client=SportClient();client.SetTimeout(.3);client.Init()
     version_code,server_version=client.GetServerApiVersion()
     if version_code!=0 or server_version!=client.GetApiVersion():

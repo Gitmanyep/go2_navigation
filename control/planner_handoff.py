@@ -10,6 +10,7 @@ import socket
 import threading
 import time
 
+from factory_backend import ModeUnconfirmed
 from manual_panel import real_client
 from plan_link import checked_twist
 from remote_handoff_preview import REMOTE_TOPIC, RemoteHandoff
@@ -152,7 +153,14 @@ class Handoff:
             if state != 'ready':
                 self.cancel(state)
                 return
-            self.client.arm(permit=lambda: self.permit_acquisition(request))
+            try:
+                self.client.arm(permit=lambda: self.permit_acquisition(request))
+            except ModeUnconfirmed as exc:
+                if self.client.armed or self.client.api_owned:
+                    raise
+                self.cancel('mcf_mode_unconfirmed')
+                self.stop_detail['mode_error'] = str(exc)
+                return
             # Mode queries and ownership transfer can take multiple cycles.
             self.receive()
             if self.request_time() != request:
@@ -272,7 +280,7 @@ def main():
                 except (ValueError, TypeError, OSError):
                     pass
 
-        client, mode = real_client(args.iface, log_sdk)
+        client, mode = real_client(args.iface, log_sdk, preview_on_mode_failure=True)
         if not client.avoidance_enabled:
             raise RuntimeError('factory_avoidance_required')
         from unitree_sdk2py.core.channel import ChannelSubscriber

@@ -339,6 +339,7 @@ def main():
             if 'edt' in snap:
                 timing['edt'] = snap['edt']
                 timing['search_ms'] = snap['search_ms']
+                timing['route_metrics'] = snap['route_metrics']
             if 'pursuit' in snap:
                 timing['pursuit'] = snap['pursuit']
             failure=sweep_failure(snap)
@@ -366,6 +367,8 @@ def main():
                 display_source = engine.display_returns
                 samples = display_samples(display_source)
             visual = {k:snap.get(k) for k in PLAN_VISUAL_FIELDS}
+            if engine.corridor_sample is not None:
+                visual['corridor'] = (str(a.output/'corridor.jsonl'),engine.corridor_sample)
             visual['display_samples'] = samples if snap['valid'] else None
             visuals.offer(plan_start,snap['frame'],snap['source_stamp'],engine.voxel_size,visual)
             label=Marker(header=header,ns='obstacle_preview_label',type=Marker.TEXT_VIEW_FACING)

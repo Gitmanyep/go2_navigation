@@ -193,6 +193,29 @@ class HandoffTests(unittest.TestCase):
         self.assertTrue(self.client.armed)
         self.assertAlmostEqual(self.client.arm_deadline,self.now+.25)
 
+    def test_mode_refusal_keeps_manual_and_requires_new_request(self):
+        for result in ((1,None),(0,{}),(0,{'name':'other'}),TimeoutError()):
+            with self.subTest(result=result):
+                self.client.check_mode=Mock(side_effect=[result])
+                self.plan(self.now)
+                self.controller.step()
+                self.assertEqual(self.controller.stop_detail['reason'],'mcf_mode_unconfirmed')
+                self.assertFalse(self.controller.gate.tracking_requested)
+                self.assertFalse(self.client.api_owned)
+                self.now+=.001
+                self.plan(self.now)
+                self.controller.step()
+                self.client.check_mode.assert_called_once()
+                self.avoid.UseRemoteCommandFromApi.assert_not_called()
+                self.avoid.Move.assert_not_called()
+                self.now+=.001
+                self.controller.gate=RemoteHandoff()
+                authorize(self.controller.gate)
+        self.client.check_mode=lambda:(0,{'name':'mcf'})
+        self.plan(self.now)
+        self.controller.step()
+        self.assertTrue(self.client.armed)
+
     def test_only_acknowledged_request_can_arm(self):
         self.plan(1.305, requested_at=None)
         self.plan(1.306, 'sweep_blocked', requested_at=1.0)

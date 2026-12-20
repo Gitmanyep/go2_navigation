@@ -4,6 +4,20 @@ import threading
 import time
 
 
+class ModeUnconfirmed(RuntimeError):
+    """Read-only mode query failed, before any attempt at API ownership."""
+
+
+def require_mcf(check):
+    try:
+        code, mode = check()
+    except Exception as exc:
+        raise ModeUnconfirmed('原厂 mcf 控制模式未确认: '+type(exc).__name__) from exc
+    if code != 0 or not isinstance(mode,dict) or mode.get('name') != 'mcf':
+        raise ModeUnconfirmed('原厂 mcf 控制模式未确认: %r %r' % (code, mode))
+    return mode
+
+
 class StateFeedback:
     # Conservative Go2 test interlock, not a firmware readiness specification.
     MIN_TEST_BODY_HEIGHT_M = .20
@@ -80,9 +94,7 @@ class FactoryVelocityClient:
         if self.armed or self.api_owned:
             raise RuntimeError('已有接管，先停止并交还')
         self.feedback.require_test_height()
-        code, mode = self.check_mode()
-        if code != 0 or not isinstance(mode, dict) or mode.get('name') != 'mcf':
-            raise RuntimeError('原厂 mcf 控制模式未确认')
+        require_mcf(self.check_mode)
         code, enabled = self.avoidance.SwitchGet()
         if code != 0 or type(enabled) is not bool or enabled != self.avoidance_enabled:
             raise RuntimeError('原厂避障状态已改变或查询失败，请重新打开面板')

@@ -132,6 +132,18 @@ class DeparturePolicyTests(unittest.TestCase):
         self.assertEqual(_soft_penalty(.10,.30,dict(s,edt_clearance_weight=0.,
                                                       edt_center_weight=0.)),0.)
 
+    def test_short_route_preference_and_saturation(self):
+        from native.obstacle_plan import _soft_penalty, _direction_cost
+        s = ObstaclePreview(json.loads((ROOT/'config/native_obstacle_plan.json').read_text())).s
+        self.assertEqual(_soft_penalty(.30,.55,s),0.)
+        weight = s['route_direction_weight']
+        self.assertEqual(_direction_cost(0.,weight),0.)
+        self.assertEqual(_direction_cost(.5,weight),_direction_cost(-1.,weight))
+        self.assertGreater(_direction_cost(.4,weight),_direction_cost(.1,weight))
+        worst = _soft_penalty(0.,.30,s) + _direction_cost(1.,weight)
+        self.assertLessEqual(worst,.16)
+        self.assertLess(3.*(1.+worst),3.5)
+
     def test_local_goal_edt_preference_is_bounded(self):
         from native.obstacle_plan import _goal_score
         self.assertGreater(_goal_score(3.,.1,.1), _goal_score(3.,.1,.8))

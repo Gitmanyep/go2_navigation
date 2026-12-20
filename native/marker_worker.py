@@ -1,4 +1,5 @@
 """Expensive RViz layers, isolated from DDS and the private motion link."""
+import json
 import multiprocessing
 from queue import Empty, Full
 import time
@@ -37,6 +38,71 @@ class MarkerWorker:
         self.process.join(timeout=1.)
 
 
+def corridor_report(data, sample):
+    """Compare two constrained paths on the same strict grid, never for control."""
+    from native.obstacle_plan import astar, route_metrics
+    from scipy.ndimage import label
+    grid, res = data['grid'], data['resolution']
+    origin = np.asarray(data['origin'])
+    start, goal = sample['start'], sample['goal']
+    def world(cell):
+        return (origin+(np.asarray(cell)+.5)*res).tolist()
+    result = dict(start_xy=world(start),goal_xy=world(goal),requested_xy=sample['requested_xy'],
+                  goal_selection=sample['selection'],selected=sample['selected'])
+    h,w = grid.shape
+    if any(not (0<=x<w and 0<=y<h) for x,y in (start,goal)):
+        return dict(result,state='outside_grid')
+    dx,dy = goal[0]-start[0], goal[1]-start[1]
+    span = np.hypot(dx,dy)
+    if span < 1:
+        return dict(result,state='at_goal')
+    yy,xx = np.indices(grid.shape)
+    along = ((xx-start[0])*dx+(yy-start[1])*dy)/span
+    lateral = np.abs((xx-start[0])*dy-(yy-start[1])*dx)/span*res
+    band = lateral <= .25
+    blocked = grid != 0
+    def compare(excluded):
+        mask = blocked | excluded
+        # Strict diagonals require both side cells, so four-connectivity
+        # remains exact even when the diagnostic search times out.
+        components,_ = label(~mask)
+        a,b = components[start[1],start[0]],components[goal[1],goal[0]]
+        if not a or a != b:
+            return dict(connected=False,reason='disconnected',metrics=None)
+        route,reason = astar(mask,start,goal,.08,penalty=sample['penalty'])
+        return dict(connected=True,reason=reason,metrics=route_metrics(route,sample['penalty'],res))
+
+    # Record the first blocked cell along the direct segment, including
+    # corner neighbours that would veto an A* diagonal.
+    hit = None
+    prev = start
+    for i in range(max(abs(dx),abs(dy))+1):
+        f = i/max(abs(dx),abs(dy))
+        x,y = start[0]+round(dx*f),start[1]+round(dy*f)
+        for a,b in ((x,prev[1]),(prev[0],y),(x,y)):
+            if not blocked[b,a]:
+                continue
+            if not sample['inside'][b,a]:kind='outside'
+            elif grid[b,a]==100:kind='obstacle'
+            elif sample['low'][b,a]:kind='low_return'
+            elif sample['unresolved'][b,a]:kind='unresolved'
+            elif grid[b,a]==50:kind='clearance'
+            else:kind='unknown'
+            hit = dict(kind=kind,cell_xy=world((a,b)),cell=[a,b])
+            break
+        if hit is not None:break
+        prev=(x,y)
+    result.update(first_line_block=hit,band_half_width_m=.25)
+    if sample['departure'] is not None:
+        return dict(result,state='departure_exception_not_compared')
+    result['middle'] = compare(~band)
+    # Force a distinct bypass at the segment midpoint. A two-cell-thick
+    # cross section cannot be jumped by one diagonal step.
+    if span > 4:
+        result['bypass'] = compare(band & (np.abs(along-span*.5)<=1.))
+    return result
+
+
 def _run(layer, frames):
     import rospy
     from std_msgs.msg import Header
@@ -52,6 +118,7 @@ def _run(layer, frames):
         pubs = dict(map=rospy.Publisher(prefix+'map', Marker, queue_size=1),
                     sweep=rospy.Publisher(prefix+'sweep', MarkerArray, queue_size=1))
 
+    next_corridor = 0.
     due = 0.
     pending = None
     while not rospy.is_shutdown() and multiprocessing.parent_process().is_alive():
@@ -66,6 +133,17 @@ def _run(layer, frames):
         received, frame, stamp, size, data = pending
         pending = None
         due = time.monotonic() + DISPLAY_PERIOD
+        if layer == 'plan' and 'corridor' in data and received >= next_corridor:
+            next_corridor = received+1.
+            path,sample = data.pop('corridor')
+            try:
+                report = corridor_report(data,sample)
+                report.update(plan_start=received,source_stamp=stamp)
+                with open(path,'a') as stream:
+                    stream.write(json.dumps(report,allow_nan=False)+'\n')
+            except Exception as exc:
+                # A failed diagnostic must not take down RViz or planning.
+                rospy.logwarn_throttle(10.,'corridor diagnostic: %s'%exc)
         if not any(pub.get_num_connections() for pub in pubs.values()):
             continue
         header = Header(frame_id=frame, stamp=rospy.Time.from_sec(stamp))
