@@ -406,7 +406,19 @@ def _review_continues(previous, sample, timeout):
 def _clean_support(centre, neighbours):
     # All four quadrants in the former hazard cell, plus measured support
     # in each side neighbour. A single conflicting return sets bit 4.
-    return centre == 15 and len(neighbours)==4 and all(0 < value < 16 for value in neighbours)
+    return _support_problem(centre,neighbours) is None
+
+
+def _support_problem(centre, neighbours):
+    if centre >= 16:
+        return 'column_conflict'
+    if centre != 15:
+        return 'incomplete_quadrants'
+    if any(value >= 16 for value in neighbours):
+        return 'neighbour_conflict'
+    if len(neighbours)!=4 or any(value <= 0 for value in neighbours):
+        return 'neighbour_missing'
+    return None
 
 
 def _reclassified(required, observed, size):
@@ -432,10 +444,10 @@ def _column_returns(points, cells, resolution):
     return found
 
 
-def _clean_cross(coverage, x, y):
+def _cross_problem(coverage, x, y):
     if not (0 < x < coverage.shape[1]-1 and 0 < y < coverage.shape[0]-1):
-        return False
-    return _clean_support(coverage[y,x], (coverage[y-1,x], coverage[y+1,x],
+        return 'coverage_edge'
+    return _support_problem(coverage[y,x], (coverage[y-1,x], coverage[y+1,x],
                                           coverage[y,x-1], coverage[y,x+1]))
 
 
@@ -510,6 +522,7 @@ class _CloudUpdate:
             return set(zip(x.tolist(), y.tolist()))
 
         self.ground = cells(ground & in_area)
+        self.ground_index = np.asarray(list(self.ground),int).reshape(-1,2)
         self.low_returns = cells(low & near_area)
         self.obstacles = cells(collision & near_area)
         self.reach = reach
@@ -517,6 +530,147 @@ class _CloudUpdate:
         self.display_returns = (a, ground, collision, low, in_area, half)
         self.fit_finished = time.monotonic()
         return self
+
+
+@dataclass(frozen=True)
+class Reference:
+    """Geometry only. No speed, clearance decision or reusable motion permit."""
+    key: tuple
+    started: float
+    stamp: float
+    origin: np.ndarray
+    cells: tuple
+    selection: str
+
+    def matches(self, key, now):
+        return self.key == key and 0 <= now-self.started < .30
+
+    def validated_suffix(self, start, origin, res, grid, ground):
+        # World cells survive a rolling origin. Trim only the first few
+        # already traversed cells; never jump to a later hairpin.
+        offset = np.rint((self.origin-origin)/res).astype(int)
+        first = (start[0]-offset[0],start[1]-offset[1])
+        try:
+            index = self.cells.index(first,0,4)
+        except ValueError:
+            return None
+        if len(self.cells)-index < 3:
+            return None
+        cells = np.asarray(self.cells[index:],int)+offset
+        x,y = cells.T
+        if (x.min()<0 or y.min()<0 or x.max()>=grid.shape[1] or y.max()>=grid.shape[0]
+                or not ground[y[-1],x[-1]] or grid[y,x].any()
+                or grid[y[1:],x[:-1]].any() or grid[y[:-1],x[1:]].any()):
+            return None
+        return cells
+
+
+class RoutePlanner:
+    """One background refresh, consumed only on the tracking thread."""
+    def __init__(self, executor):
+        self.executor = executor
+        self.pending = self.reference = self.refresh = self.diagnostics = None
+        self.epoch = 0
+
+    def invalidate(self):
+        self.epoch += 1
+        self.reference = self.refresh = self.diagnostics = None
+        if self.pending is not None:
+            self.pending.cancel()
+            self.pending = None
+
+    def submit_refresh(self):
+        if self.refresh is not None and self.pending is None:
+            self.pending = self.executor.submit(_search_reference, **self.refresh)
+        self.refresh = None
+
+    def poll(self, key, now):
+        if self.pending is not None and self.pending.done():
+            result, self.pending = self.pending.result(), None
+            ref = result['reference']
+            if ref.matches(key,now) and (self.reference is None or ref.started > self.reference.started):
+                self.remember(result)
+        if self.reference is not None and not self.reference.matches(key,now):
+            self.reference = self.diagnostics = None
+        return self.reference
+
+    def remember(self, result):
+        ref = result['reference']
+        self.reference = ref if ref.cells else None
+        # Retain the original search costs only for same-map diagnostics.
+        self.diagnostics = result if ref.cells else None
+
+
+def _search_reference(*, key, mono, stamp, settings, origin, xy, pos, target, grid,
+                      blocked, ground, hazards, start, goal, departure, evidence,
+                      directional, latch, axis, norm):
+    """Read a single map snapshot. This function never reads the live engine."""
+    res = settings['grid_resolution_m']
+    out = dict(goal=target.tolist(),requested_goal_evidence=evidence)
+    # One field per goal check. Never modify the hard mask, departure
+    # permission, ground support requirement or sweep evidence.
+    edt_start = time.monotonic()
+    edt, penalty = route_cost_field(blocked, grid, settings)
+    heading = target-pos[:2]
+    heading_length = np.linalg.norm(heading)
+    if heading_length > res:
+        ux,uy = heading/heading_length
+        lateral = (xy[:,:,0]-pos[0])*uy - (xy[:,:,1]-pos[1])*ux
+        penalty = penalty + _direction_cost(lateral,settings['route_direction_weight'])
+    out['edt'] = dict(compute_ms=round((time.monotonic()-edt_start)*1000, 3))
+    search_start = time.monotonic()
+    components = None
+    # A valid diagonal always has a four-connected alternative. Reject
+    # disconnected targets before spending the budget exhausting A*.
+    # The one-way departure exception still goes through the full search.
+    if (directional and departure is None
+            and out['requested_goal_evidence']=='ground_candidate'
+            and grid[start[1],start[0]] == 0):
+        components,_ = label(grid==0)
+    # A declared start is a departure exception, never a destination.
+    if out['requested_goal_evidence']=='assumed_start':
+        route, reason = [], 'goal_ground_unobserved'
+    elif components is not None and components[start[1],start[0]] != components[goal[1],goal[0]]:
+        route, reason = [], 'no_collision_free_route'
+    else:
+        route, reason = astar((grid!=0), start, goal, settings['planning_budget_s'],
+                              departure=departure, penalty=penalty)
+    if directional:
+        out['desired_goal'] = target.tolist()
+        out['goal_selection'] = 'desired'
+        if not route and reason != 'planning_timeout':
+            route, local_goal, reason = reachable_direction_goal(
+                grid,start,origin,res,pos[:2],axis/norm,
+                min(norm,settings['goal_distance_m']) if latch else settings['goal_distance_m'],
+                settings['planning_budget_s'],
+                ground=ground, departure=departure, penalty=penalty,components=components)
+            if local_goal is not None:
+                goal=local_goal
+                out['goal']=(origin+(np.asarray(goal)+.5)*res).tolist()
+                out['goal_selection']='reachable_local'
+            else:
+                out['goal']=None
+                out['goal_selection']='none'
+    out['search_ms'] = round(1000*(time.monotonic()-search_start), 2)
+    before_center = time.monotonic()
+    original = route
+    if route and departure is None and settings.get('footprint_shape')=='rectangle':
+        route = center_route(original,grid,hazards,res)
+    out['route_metrics'] = route_metrics(route,penalty,res)
+    out['centering'] = dict(changed=route is not original,
+        raw_metrics=route_metrics(original,penalty,res) if route is not original else out['route_metrics'],
+        compute_ms=round(1000*(time.monotonic()-before_center),3))
+    # Consumer is isolated from planning. All arrays belong to this snapshot.
+    if route:
+        rx, ry = np.asarray(route, dtype=int).T
+        out['edt'].update(min_distance_m=float(edt[ry,rx].min()),
+                          goal_distance_m=float(edt[ry[-1],rx[-1]]),
+                          mean_penalty=float(penalty[ry,rx].mean()))
+        if route is not original:
+            out['centering']['raw_xy'] = (origin+(np.asarray(original)+.5)*res).tolist()
+    return dict(reference=Reference(key,mono,stamp,origin,tuple(route),
+                                    out.get('goal_selection','desired')),
+                reason=reason,goal=goal,fields=out,penalty=penalty)
 
 
 class ObstaclePreview:
@@ -560,11 +714,13 @@ class ObstaclePreview:
         self.roll_since = None
         self.fit_trace = {}
         self._break_review()
+        self.recheck = None
         if mono is not None:
             self.reset_mono = max(self.reset_mono, mono)
         self._projection = None
         self.display_returns = None
         self.ground = set()
+        self.ground_index = None
         self.next_anchor = None
         self.ground_fit = dict(model=self.s['ground_model'],state='waiting_for_voxels')
         self.obstacles = set()
@@ -584,6 +740,7 @@ class ObstaclePreview:
     def _break_review(self):
         self.review_progress = {}
         self.review_block = {}
+        self.review_interruption = 'missing_review_evidence'
         self.review_sample = self.previous_review = None
 
     def _prepare_review(self, points, stamp, mono, hazards, size):
@@ -629,26 +786,35 @@ class ObstaclePreview:
         stamp, mono, _, _ = self.review_sample
         previous = self.previous_review
         self.previous_review, self.review_sample = self.review_sample, None
+        self.review_block = {}
+        self.review_interruption = None
         if previous is not None and not _review_continues(previous,self.previous_review,self.s['input_timeout_s']):
             self.review_progress.clear()
             if previous[3] == self.previous_review[3]:
+                self.review_interruption = 'repeated_cloud'
                 return
         coverage = self.fit_trace['coverage']
         ox,oy = self.fit_trace['origin']
         progress = {}
         cleared = []
-        self.review_block = {}
-        candidates = self.reviewable.intersection(self.ground)
-        mixed = candidates.intersection(self.mixed_columns) - self.obstacles - self.low_returns
+        candidates = self.reviewable.intersection(self.ground) - self.obstacles - self.low_returns
+        supported = set()
+        for cell in candidates:
+            problem = _cross_problem(coverage,cell[0]-ox,cell[1]-oy)
+            if problem:
+                self.review_block[cell] = problem
+            elif self.recheck and self.recheck[0]==cell and mono <= self.recheck[1]:
+                self.review_block[cell] = 'waiting_for_new_cloud'
+            else:
+                supported.add(cell)
+        # Index the old XYZ positions only for cells passing the cheaper
+        # centre and neighbour checks in this very observation.
+        mixed = supported.intersection(self.mixed_columns)
         observed = {}
         if mixed:
             points, ground, _, _, inside, _ = self.display_returns
             observed = _column_returns(points[ground & inside], mixed, self.s['grid_resolution_m'])
-        for cell in candidates:
-            if cell in self.obstacles or cell in self.low_returns:
-                continue
-            if not _clean_cross(coverage,cell[0]-ox,cell[1]-oy):
-                continue
+        for cell in supported:
             if cell in self.mixed_columns and not _reclassified(
                     self.mixed_columns[cell],observed.get(cell,set()),self.current_voxel_size):
                 self.review_block[cell] = 'previous_xyz_not_reclassified'
@@ -668,6 +834,38 @@ class ObstaclePreview:
                                history_cleared_total=self.history_cleared)
         if cleared:
             self.ground_fit['cleared_indices'] = [[int(x),int(y)] for x,y in cleared]
+
+    def history_reason(self, cell):
+        if cell in self.obstacles:
+            return 'obstacle'
+        if cell in self.low_returns:
+            return 'low_return'
+        if cell not in self.reviewable:
+            return 'missing_review_evidence'
+        if self.review_interruption:
+            return self.review_interruption
+        if cell not in self.ground:
+            return 'ground_missing'
+        if cell in self.review_block:
+            return self.review_block[cell]
+        if cell in self.review_progress:
+            count,start,received,_ = self.review_progress[cell]
+            stamp,mono,_,_ = self.previous_review
+            if count>=5 and min(stamp-start,mono-received)>=.5:
+                return 'waiting_for_viewpoint'
+            return 'collecting_frames'
+        return 'waiting_for_new_cloud'
+
+    def restart_review(self, cell, now):
+        """Discard only accumulated approvals. Never delete a hazard."""
+        if (cell not in self.reviewable or cell in self.obstacles or cell in self.low_returns
+                or self.zone_press is not None or self.direction is not None or self.goal is not None
+                or not self.voxel_clock.valid(now) or not self.pose_clock.valid(now)):
+            return False
+        self.recheck = (cell,now)
+        self.review_progress.pop(cell,None)
+        self.review_block[cell] = 'waiting_for_new_cloud'
+        return True
 
     def remote_start_zone(self, pressed_at):
         """One fixed odom centre per A+B chord. Never use a post-press pose."""
@@ -967,6 +1165,7 @@ class ObstaclePreview:
             a = self.display_returns[0]
             self.received_points = len(a)
             self.ground = update.ground
+            self.ground_index = update.ground_index
             self.low_returns = update.low_returns
             hazards = update.obstacles | self.low_returns
             self.hazard_stamps.update(dict.fromkeys(hazards, stamp))
@@ -992,15 +1191,15 @@ class ObstaclePreview:
         xy = origin+np.stack((xx+.5,yy+.5),axis=-1)*res
         inside = np.linalg.norm(xy-self.area_centre,axis=-1) <= radius-res*math.sqrt(.5)
         origin_cell = np.rint(origin/res).astype(int)
-        def project(cells):
+        def project(cells, indices=None):
             mask = np.zeros_like(inside)
             if cells:
-                c = np.asarray(list(cells), int) - origin_cell
+                c = (indices if indices is not None else np.asarray(list(cells), int)) - origin_cell
                 keep = (c>=0).all(axis=1) & (c<shape[::-1]).all(axis=1)
                 mask[c[keep,1], c[keep,0]] = True
             return mask
 
-        ground = project(self.ground) & inside
+        ground = project(self.ground,self.ground_index) & inside
         obstacle = project(self.obstacles)
         low = project(self.low_returns)
         # Missing occupancy is not a clearing observation. Keep its clearance
@@ -1011,8 +1210,10 @@ class ObstaclePreview:
         self._projection = key, layers
         return layers
 
-    def snapshot(self, mono):
+    def snapshot(self, mono, *, planner=None):
         self.corridor_sample = None
+        if planner is not None:
+            planner.refresh = None
         started = time.monotonic()
         res, radius = self.s['grid_resolution_m'], self.s['preview_radius_m']
         n = 2*math.ceil(radius/res)+1
@@ -1167,73 +1368,59 @@ class ObstaclePreview:
         departure = clearance_departure(grid, start, clearance_start, inside, res, reach)
         if departure is not None:
             out.update(start_clearance_override=True, start_clearance_cells=int(departure.sum()))
-        # One field per goal check. Never modify the hard mask, departure
-        # permission, ground support requirement or sweep evidence.
-        edt_start = time.monotonic()
-        edt, penalty = route_cost_field(blocked, grid, self.s)
-        heading = target-pos[:2]
-        heading_length = np.linalg.norm(heading)
-        if heading_length > res:
-            ux,uy = heading/heading_length
-            lateral = (xy[:,:,0]-pos[0])*uy - (xy[:,:,1]-pos[1])*ux
-            penalty = penalty + _direction_cost(lateral,self.s['route_direction_weight'])
-        out['edt'] = dict(compute_ms=round((time.monotonic()-edt_start)*1000, 3))
-        search_start = time.monotonic()
-        components = None
-        # A valid diagonal always has a four-connected alternative. Reject
-        # disconnected targets before spending the budget exhausting A*.
-        # The one-way departure exception still goes through the full search.
-        if (self.direction is not None and departure is None
-                and out['requested_goal_evidence']=='ground_candidate'
-                and grid[start[1],start[0]] == 0):
-            components,_ = label(grid==0)
-        # A declared start is a departure exception, never a destination.
-        if out['requested_goal_evidence']=='assumed_start':
-            route, reason = [], 'goal_ground_unobserved'
-        elif components is not None and components[start[1],start[0]] != components[goal[1],goal[0]]:
-            route, reason = [], 'no_collision_free_route'
+        # Tracking owns the latest pose and all safety checks. Only immutable
+        # search inputs go to the planner, and only geometry can come back.
+        use_reference = (planner is not None and self.direction is not None
+                         and self.zone_press is not None and self.zone_error is None
+                         and departure is None and self.latch_direction_goal)
+        key = (self.generation,self.zone_press,tuple(target),self.voxel_size,
+               planner.epoch if planner is not None else None)
+        request = dict(key=key,mono=mono,stamp=self.source_stamp,settings=self.s,
+                       origin=origin,xy=xy,pos=pos,target=target,grid=grid,blocked=blocked,
+                       ground=ground,hazards=obstacle | uncertain,start=start,goal=goal,
+                       departure=departure,evidence=out['requested_goal_evidence'],
+                       directional=self.direction is not None,latch=self.latch_direction_goal,
+                       axis=axis if self.direction is not None else None,
+                       norm=norm if self.direction is not None else None)
+        ref = planner.poll(key,mono) if use_reference else None
+        suffix = ref.validated_suffix(start,origin,res,grid,ground) if ref else None
+        if suffix is not None:
+            route = suffix.tolist()
+            goal = tuple(route[-1])
+            reason = 'obstacle_only_path_preview'
+            out.update(goal_selection=ref.selection,desired_goal=target.tolist(),
+                       reference_age_ms=round(1000*(mono-ref.started),2),
+                       reference_stamp=ref.stamp,search_ms=0.,route_reused=True,
+                       centering=dict(changed=False,compute_ms=0.))
+            if ref.selection=='reachable_local':
+                out['goal'] = (origin+(suffix[-1]+.5)*res).tolist()
+            if ref.stamp!=self.source_stamp or mono-ref.started>=.15:
+                planner.refresh = request
+            result = planner.diagnostics
+            if (result and ref.stamp==self.source_stamp and len(route)==len(ref.cells)
+                    and np.array_equal(origin,ref.origin)):
+                fields = result['fields']
+                out.update(edt=fields['edt'],route_metrics=fields['route_metrics'],
+                           centering=fields['centering'])
+            else:
+                result = None
         else:
-            route, reason = astar((grid!=0), start, goal, self.s['planning_budget_s'],
-                                  departure=departure, penalty=penalty)
-        if self.direction is not None:
-            out['desired_goal'] = target.tolist()
-            out['goal_selection'] = 'desired'
-            if not route and reason != 'planning_timeout':
-                route, local_goal, reason = reachable_direction_goal(
-                    grid,start,origin,res,pos[:2],axis/norm,
-                    min(norm,self.s['goal_distance_m']) if self.latch_direction_goal else self.s['goal_distance_m'],
-                    self.s['planning_budget_s'],
-                    ground=ground, departure=departure, penalty=penalty,components=components)
-                if local_goal is not None:
-                    goal=local_goal
-                    out['goal']=(origin+(np.asarray(goal)+.5)*res).tolist()
-                    out['goal_selection']='reachable_local'
-                else:
-                    out['goal']=None
-                    out['goal_selection']='none'
-        out['search_ms'] = round(1000*(time.monotonic()-search_start), 2)
-        before_center = time.monotonic()
-        original = route
-        if route and departure is None and self.s.get('footprint_shape')=='rectangle':
-            route = center_route(original,grid,obstacle | uncertain,res)
-        out['route_metrics'] = route_metrics(route,penalty,res)
-        out['centering'] = dict(changed=route is not original,
-            raw_metrics=route_metrics(original,penalty,res) if route is not original else out['route_metrics'],
-            compute_ms=round(1000*(time.monotonic()-before_center),3))
-        # Consumer is isolated from planning. All arrays belong to this snapshot.
-        self.corridor_sample = dict(start=tuple(map(int,start)), goal=tuple(map(int,goal)),
-            penalty=penalty, departure=departure, selected=out['route_metrics'],
-            selection=out.get('goal_selection','desired'), requested_xy=target.tolist(),
-            low=low, unresolved=unresolved, inside=inside)
+            # First acquisition, lost route or an exception: require a new
+            # search before motion. A failed search cannot reuse old geometry.
+            result = _search_reference(**request)
+            out.update(result['fields'],route_reused=False)
+            route = result['reference'].cells
+            goal,reason = result['goal'],result['reason']
+            if use_reference:
+                planner.remember(result)
+        if result is not None:
+            self.corridor_sample = dict(start=tuple(map(int,start)), goal=tuple(map(int,goal)),
+                penalty=result['penalty'], departure=departure, selected=out['route_metrics'],
+                selection=out.get('goal_selection','desired'), requested_xy=target.tolist(),
+                low=low, unresolved=unresolved, inside=inside)
         if route:
-            rx, ry = np.asarray(route, dtype=int).T
-            out['edt'].update(min_distance_m=float(edt[ry,rx].min()),
-                              goal_distance_m=float(edt[ry[-1],rx[-1]]),
-                              mean_penalty=float(penalty[ry,rx].mean()))
             path = [list(origin+(np.asarray(c)+.5)*res)+[self.floor_z+self.voxel_size*.5+.04] for c in route]
             out['path'] = path
-            if route is not original:
-                out['centering']['raw_xy'] = (origin+(np.asarray(original)+.5)*res).tolist()
             out['planned_distance_m'] = float(np.linalg.norm(np.asarray(path[-1][:2])-pos[:2]))
             if len(path)>1:
                 if self.s.get('footprint_shape')=='rectangle':
@@ -1261,10 +1448,7 @@ class ObstaclePreview:
                             hit['history_reviewable'] = cell in self.reviewable
                             hit['history_frames'] = self.review_progress.get(cell,(0,))[0]
                             hit['history_mixed'] = cell in self.mixed_columns
-                            hit['history_reason'] = self.review_block.get(cell,
-                                'confirming' if hit['history_frames'] else
-                                'insufficient_support_or_continuity' if cell in self.reviewable else
-                                'missing_review_evidence')
+                            hit['history_reason'] = self.history_reason(cell)
                     out.update(sweep=sweep, sweep_visual=visual)
                     if sweep['state']!='clear':
                         reason = 'sweep_'+sweep['state']

@@ -7,9 +7,10 @@ from unittest.mock import patch
 
 import numpy as np
 
-from native.obstacle_node import encode_plan, refresh_delay, direction_receipt, check_delay, remaining_ms, sweep_failure
+from native.obstacle_node import StartReview, encode_plan, refresh_delay, direction_receipt, check_delay, remaining_ms, sweep_failure
 from native.footprint_sweep import refinement_tiers
 from native.obstacle_plan import (ObstaclePreview, StreamLease, _review_complete,
+                                  Reference, RoutePlanner, _support_problem,
                                   _review_continues, _clean_support, _reclassified)
 
 
@@ -33,6 +34,59 @@ class ObservationPolicyTests(unittest.TestCase):
             self.assertFalse(_clean_support(partial,(15,)*4))
         for nearby in ((),(1,1,1),(1,0,1,1),(1,1,1,31)):
             self.assertFalse(_clean_support(15,nearby))
+
+    def test_support_diagnostics_distinguish_conflict_from_missing(self):
+        self.assertEqual(_support_problem(31,(1,)*4),'column_conflict')
+        self.assertEqual(_support_problem(7,(1,)*4),'incomplete_quadrants')
+        self.assertEqual(_support_problem(15,(1,0,1,1)),'neighbour_missing')
+        self.assertEqual(_support_problem(15,(1,31,1,1)),'neighbour_conflict')
+
+    def test_reference_lifetime_and_handoff_barrier(self):
+        planner=RoutePlanner(None)
+        key=(4,2233.,None,.05,planner.epoch)
+        ref=Reference(key,2233.797578968,0.,None,(),'desired')
+        planner.reference=ref
+        self.assertIs(planner.poll(key,2233.87782112),ref)
+        self.assertIsNone(planner.poll(key,2234.1))
+        self.assertFalse(ref.matches(key,2233.7))
+        planner.reference=ref
+        planner.invalidate()
+        self.assertIsNone(planner.poll(key,2233.88))
+        self.assertFalse(ref.matches((*key[:-1],planner.epoch),2233.88))
+
+    def test_restart_review_retains_recorded_hazard(self):
+        engine=ObstaclePreview(self.cfg,remote_start=True)
+        cell=(-39,-10)
+        engine.reviewable.add(cell)
+        engine.hazard_stamps[cell]=2233.
+        engine.review_progress[cell]=(1,2233.,2233.,None)
+        self.assertFalse(engine.restart_review(cell,2233.1))
+        with patch.object(StreamLease,'valid',return_value=True):
+            engine.zone_press=2233.
+            self.assertFalse(engine.restart_review(cell,2233.1))
+            engine.zone_press=None
+            self.assertTrue(engine.restart_review(cell,2233.1))
+            self.assertNotIn(cell,engine.review_progress)
+            self.assertIn(cell,engine.hazard_stamps)
+            engine.low_returns.add(cell)
+            self.assertFalse(engine.restart_review(cell,2233.2))
+
+    def test_recorded_review_is_bound_to_manual_cell_and_window(self):
+        from unittest.mock import Mock
+        watch=StartReview()
+        xy=[-3.85,-.95]
+        hit=dict(kind='unresolved',sample_s=0.,whole_cell_in_zone=True,cell_xy=xy)
+        snap=dict(valid=True,requested_at=1.,resolution=.1)
+        engine=ObstaclePreview(self.cfg,remote_start=True)
+        engine.hazard_stamps[(-39,-10)]=1.
+        engine.restart_review=Mock(return_value=True)
+        watch.update(engine,snap,dict(first_block=hit),1.,False,xy)
+        watch.update(engine,snap,None,2.,True,None)
+        engine.restart_review.assert_not_called()
+        watch.update(engine,snap,None,3.,True,xy)
+        engine.restart_review.assert_called_once_with((-39,-10),3.)
+        self.assertIsNone(watch.update(engine,snap,None,32.,True,xy))
+        self.assertEqual(engine.restart_review.call_count,1)
 
     def test_review_requires_distinct_fresh_snapshots(self):
         a=(1797342781.222332,1825.011967319,.05,1)

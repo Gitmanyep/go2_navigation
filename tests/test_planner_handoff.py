@@ -11,7 +11,7 @@ from unittest.mock import Mock, call, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]/'control'))
 from factory_backend import FactoryVelocityClient
-from planner_handoff import Handoff, release
+from planner_handoff import Handoff, release, acquisition_state
 from remote_handoff_preview import RemoteHandoff
 
 NEUTRAL = (0.,) * 4
@@ -171,6 +171,33 @@ class HandoffTests(unittest.TestCase):
             self.controller.step()
             self.assertFalse(self.client.api_owned)
 
+    def test_recorded_short_headroom_waits_only_at_acquisition(self):
+        for sent,deadline in ((2233.797578968,2233.842040684),
+                              (2237.120125938,2237.205016886)):
+            request=sent-.1
+            packet=dict(started=sent,deadline=deadline,requested_at=request,
+                        reason='ready',twist=[.1,0.])
+            self.assertEqual(acquisition_state(packet,request,sent),'waiting_for_plan')
+            self.assertEqual(acquisition_state(packet,request,request+1.),'plan_wait_timeout')
+        self.plan(self.now)
+        self.controller.step()
+        self.now+=.05
+        deadline=self.now+.044
+        self.tx.send(json.dumps(dict(started=self.now,deadline=deadline,requested_at=1.3,
+                                     reason='ready',twist=[.1,0.])).encode())
+        self.controller.step()
+        self.assertEqual(self.client.arm_deadline,deadline)
+
+    def test_expiry_at_renewal_returns_to_manual(self):
+        self.plan(self.now)
+        self.controller.step()
+        self.now+=.05
+        self.plan(self.now)
+        with patch.object(self.client,'renew_plan',side_effect=RuntimeError('planner_lease_expired')):
+            self.controller.step()
+        self.assertFalse(self.client.api_owned)
+        self.assertEqual(self.controller.stop_detail['cause'],'expired_during_renewal')
+
     def test_renewal_does_not_revive_expired_ownership(self):
         self.plan(self.now)
         self.controller.step()
@@ -182,6 +209,7 @@ class HandoffTests(unittest.TestCase):
         detail = self.controller.stop_detail
         self.assertEqual(detail['decision'],self.now)
         self.assertEqual(detail['active_deadline'],expiry)
+        self.assertEqual(detail['cause'],'active_lease_expired')
         self.assertGreater(detail['packet_deadline'],detail['decision'])
 
     def test_packet_with_four_ms_left_can_renew_before_expiry(self):

@@ -49,6 +49,35 @@ def sweep_failure(snap):
     return result
 
 
+class StartReview:
+    """Watch one world cell from a real, blocked A+B start for up to 30 s."""
+    def __init__(self):
+        self.watch = None
+
+    def update(self, engine, snap, failure, now, manual, request):
+        hit = failure and failure['first_block']
+        if (hit and hit['kind']=='unresolved' and hit['sample_s']==0
+                and hit['whole_cell_in_zone'] and snap.get('requested_at') is not None):
+            xy = hit['cell_xy']
+            cell = tuple(map(int,np.floor(np.asarray(xy)/snap['resolution'])))
+            self.watch = (engine.generation,cell,xy,now)
+        if not self.watch:
+            return None
+        generation,cell,xy,started = self.watch
+        if generation!=engine.generation or now-started>30:
+            self.watch = None
+            return None
+        if not snap['valid']:
+            return dict(cell_xy=xy,reason='invalid_observation')
+        if cell not in engine.hazard_stamps:
+            self.watch = None
+            return dict(cell_xy=xy,reason='review_ended')
+        restarted = bool(manual and request==xy and engine.restart_review(cell,now))
+        return dict(cell_xy=xy,reason=engine.history_reason(cell),restarted=restarted,
+                    frames=engine.review_progress.get(cell,(0,))[0],
+                    active=bool(engine.recheck and engine.recheck[0]==cell and engine.recheck[1]>=started))
+
+
 def direction_receipt(received, now, age, timeout):
     """ROS age already includes the time spent in the callback queue."""
     if not math.isfinite(age) or age < -.05 or age > timeout:
@@ -140,7 +169,7 @@ class TrackingLog:
 
 def main():
     import rospy
-    from native.obstacle_plan import ObstaclePreview
+    from native.obstacle_plan import ObstaclePreview, RoutePlanner
     from perception.ros_messages import pointcloud_xyz
     from sensor_msgs.msg import PointCloud2
     from nav_msgs.msg import Odometry, Path as NavPath
@@ -162,6 +191,9 @@ def main():
     control_status='LIVE | WAITING FOR HANDOFF' if link else 'NO CONTROL'
     engine=ObstaclePreview(settings, latch_direction_goal=link is not None, remote_start=link is not None)
     requested_at=None
+    owner=None
+    review=StartReview()
+    review_request=None
     rospy.init_node('go2_obstacle_only_path_preview')
     prefix='/go2/obstacle_preview/'
     pubs={k:rospy.Publisher(prefix+k,cls,queue_size=1) for k,cls in [
@@ -195,6 +227,9 @@ def main():
     # Keep exactly one fit in flight. Incoming clouds overwrite a single
     # latest slot, never an unbounded executor queue.
     fitter=ThreadPoolExecutor(max_workers=1,thread_name_prefix='ground') if link else None
+    searches=ThreadPoolExecutor(max_workers=1,thread_name_prefix='route') if link else None
+    planner=RoutePlanner(searches) if searches else None
+    next_visual=0.
     pending=None
     fit_start=None
     check_cost=0.
@@ -204,7 +239,7 @@ def main():
             wake.notify()
 
     def input_one(item):
-        nonlocal last_input_error,metadata,pending,fit_start
+        nonlocal last_input_error,metadata,pending,fit_start,review_request
         kind,m,mono=item
         error=None
         try:
@@ -246,6 +281,7 @@ def main():
                 if type(seq) is not int or seq<=direction_seq.get(key,-1):raise ValueError('direction_replay')
                 if len(direction_seq)>100:raise ValueError('too_many_direction_sessions')
                 direction_seq[key]=seq
+                review_request = d.get('review_xy') if d.get('valid') is False else None
                 engine.set_direction(d['vector'] if d.get('valid') else [0,0,0],receipt)
         except (ValueError,KeyError,TypeError) as exc:
             error=last_input_error=kind+':'+str(exc)
@@ -288,6 +324,7 @@ def main():
                 if pending is not None and not pending.done() and 'cloud' in batch:
                     latest['cloud']=batch.pop('cloud')
             last_input_error=None
+            review_request=None
             for k in ('odom','metadata'):
                 if k in batch:input_one(batch[k])
             for e in commands:
@@ -312,6 +349,13 @@ def main():
                     last_input_error='cloud:'+str(exc)
                 pending=None
                 map_ms=round(1000*(time.monotonic()-fit_start),2)
+            # A newer frame may have arrived while committing history.
+            # Take the latest available observation, without queuing old fits.
+            if pending is None and map_ms is not None:
+                with wake:
+                    if 'cloud' in latest and 'metadata' not in latest and not events:
+                        if 'cloud' in batch:drops['cloud']=drops.get('cloud',0)+1
+                        batch['cloud']=latest.pop('cloud')
             if 'cloud' in batch:
                 input_one(batch['cloud'])
                 if pending is None:
@@ -338,6 +382,7 @@ def main():
                         raise ConnectionError('handoff_disconnected')
                     state=json.loads(reply)
                     control_status='LIVE | '+' | '.join(state[k] for k in ('owner','remote','plan'))
+                    owner=state['owner']
                     pressed_at=state['pressed_at']
                     requested_at=state['requested_at']
                     if requested_at is not None and not (
@@ -350,7 +395,7 @@ def main():
                             pressed_at=pressed_at,error=engine.zone_error,
                             centre_xy=centre.tolist() if centre is not None else None))+'\n')
             plan_start=time.monotonic()
-            snap=engine.snapshot(plan_start)
+            snap=engine.snapshot(plan_start,planner=planner)
             computed=time.monotonic()
             if 'search_ms' in snap:
                 check_cost=min(MIN_CHECK_PERIOD,computed-plan_start)
@@ -364,6 +409,10 @@ def main():
                 packet,data=encode_plan(packet)
                 link.send(data)
                 sent=time.monotonic()
+                if packet['reason']=='ready':
+                    planner.submit_refresh()
+                else:
+                    planner.invalidate()
                 snap.update(handoff=control_status,plan_permit=packet['reason'],requested_at=requested_at)
             else:
                 sent=computed
@@ -393,14 +442,21 @@ def main():
             previous_send=sent
             # The plan packet is already sent. Never wait for the 1 Hz report
             # to persist a failure, even if it lasts for only a single check.
+            if 'route_reused' in snap:
+                timing.update(route_reused=snap['route_reused'],reference_age_ms=snap.get('reference_age_ms'),
+                              reference_stamp=snap.get('reference_stamp'),search_ms=snap['search_ms'])
             if 'edt' in snap:
                 timing['edt'] = snap['edt']
-                timing['search_ms'] = snap['search_ms']
                 timing['route_metrics'] = snap['route_metrics']
             if 'pursuit' in snap:
                 timing['pursuit'] = snap['pursuit']
             tracking.observe(snap,timing)
             failure=sweep_failure(snap)
+            if link:
+                review_status=review.update(engine,snap,failure,sent,
+                    owner=='MANUAL' and requested_at is None and not last_input_error,review_request)
+                if review_status:
+                    timing['start_review']=review_status
             failure_key=None
             if failure is not None:
                 timing['sweep_failure']=failure
@@ -421,14 +477,18 @@ def main():
             velocity.twist.linear.x,velocity.twist.angular.z=snap['candidate']
             pubs['candidate_velocity'].publish(velocity)
             # Prepare only after the private motion packet has been sent.
-            if engine.display_returns is not display_source:
-                display_source = engine.display_returns
-                samples = display_samples(display_source)
-            visual = {k:snap.get(k) for k in PLAN_VISUAL_FIELDS}
-            if engine.corridor_sample is not None:
-                visual['corridor'] = (str(a.output/'corridor.jsonl'),engine.corridor_sample)
-            visual['display_samples'] = samples if snap['valid'] else None
-            visuals.offer(plan_start,snap['frame'],snap['source_stamp'],engine.voxel_size,visual)
+            # Bound serialization of dense marker layers independently of
+            # pose checks. Path, stop signals and timing logs remain per tick.
+            if sent>=next_visual or new_failure or (not snap['valid'] and display_source is not None):
+                next_visual=sent+.20
+                if engine.display_returns is not display_source:
+                    display_source = engine.display_returns if snap['valid'] else None
+                    samples = display_samples(display_source)
+                visual = {k:snap.get(k) for k in PLAN_VISUAL_FIELDS}
+                if engine.corridor_sample is not None:
+                    visual['corridor'] = (str(a.output/'corridor.jsonl'),engine.corridor_sample)
+                visual['display_samples'] = samples if snap['valid'] else None
+                visuals.offer(plan_start,snap['frame'],snap['source_stamp'],engine.voxel_size,visual)
             label=Marker(header=header,ns='obstacle_preview_label',type=Marker.TEXT_VIEW_FACING)
             label.pose.orientation.w=1.;label.scale.z=.12;label.color.r=label.color.g=label.color.a=1.
             if snap['pose']:
@@ -510,6 +570,7 @@ def main():
     finally:
         if link:
             link.close()
+        if searches:searches.shutdown(wait=True)
         if fitter:fitter.shutdown(wait=True)
         visuals.close()
         for sub in subs:sub.unregister()

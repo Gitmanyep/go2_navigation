@@ -17,6 +17,9 @@ from remote_handoff_preview import REMOTE_TOPIC, RemoteHandoff
 
 
 PLAN_WAIT_S = 1.
+# Two control periods of headroom on acquisition only. Never extend a lease
+# or apply this threshold to renewals after the operator has handed over.
+ACQUIRE_RESERVE_S = .10
 # Only missing/late data can be waited out. An explicit stop, a blocked
 # sweep or an invalid goal cancels the pending gesture.
 WAITABLE = {'waiting_for_native_inputs', 'native_input_timeout',
@@ -37,7 +40,9 @@ def acquisition_state(packet, requested_at, now):
         return 'waiting_for_plan'
     if reason != 'ready':
         return reason
-    return 'ready' if checked_twist(packet, now) is not None else 'invalid_plan'
+    if checked_twist(packet,now) is None:
+        return 'invalid_plan'
+    return 'ready' if packet['deadline']-now >= ACQUIRE_RESERVE_S else 'waiting_for_plan'
 
 
 def release(client):
@@ -179,7 +184,9 @@ class Handoff:
                 return
             self.active_request = request
         elif self.active_request != request or self.client.needs_release():
+            cause = 'request_changed' if self.active_request != request else 'active_lease_expired'
             self.cancel('authorization_lost')
+            self.stop_detail['cause'] = cause
             return
         if not self.client.api_owned:
             raise RuntimeError('ownership_unconfirmed')
@@ -187,9 +194,19 @@ class Handoff:
         twist = checked_twist(self.packet, now)
         if twist is None or self.request_time() != request:
             self.cancel('authorization_lost')
+            self.stop_detail['cause'] = 'plan_invalid_or_expired' if twist is None else 'request_changed'
             return
         if self.client.arm_deadline != self.packet['deadline']:
-            self.client.renew_plan(self.packet['deadline'])
+            try:
+                self.client.renew_plan(self.packet['deadline'])
+            except RuntimeError as exc:
+                # The previous lease can expire between needs_release and
+                # renew_plan. Revoke it just as we would at the earlier check.
+                if str(exc) != 'planner_lease_expired':
+                    raise
+                self.cancel('authorization_lost')
+                self.stop_detail['cause'] = 'expired_during_renewal'
+                return
         if now < self.next_send:
             return
         if self.request_time() != request:
