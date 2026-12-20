@@ -4,6 +4,8 @@ Ground candidates and collision evidence are independent. An occupied voxel
 snapshot cannot certify free space, support strength or individual return ages.
 """
 from collections import deque
+from copy import copy
+from dataclasses import dataclass
 import heapq
 import math
 import time
@@ -101,50 +103,59 @@ def astar(blocked, start, goal, budget_s, *, departure=None, penalty=None):
     if not free(goal):
         return [], 'goal_in_collision_or_outside_test_area'
     deadline = time.monotonic()+budget_s
-    # Nonnegative penalties preserve the admissible eight-neighbour lower bound.
+    # A one-cell closed border makes all neighbour and diagonal side
+    # lookups safe. Keep the old (x,y) heap tie-break and strict destination.
+    stride = w+2
+    strict = np.pad(blocked == 0, 1).ravel().tolist()
+    exits = np.pad(departure, 1).ravel().tolist() if departure is not None else None
+    allowed = [a or b for a,b in zip(strict,exits)] if exits is not None else strict
+    costs = np.pad(penalty, 1).ravel().tolist() if penalty is not None else None
     gx, gy = map(int, goal)
-    start = tuple(map(int, start))
-    diagonal_extra = math.sqrt(2.) - 1.
-    def estimate(cell):
-        dx,dy = abs(cell[0]-gx), abs(cell[1]-gy)
-        return max(dx,dy) + diagonal_extra*min(dx,dy)
-    q, scores, parent = [(estimate(start), 0., start)], {start: 0.}, {}
+    sx, sy = map(int, start)
+    first = (sy+1)*stride+sx+1
+    last = (gy+1)*stride+gx+1
+    diagonal = math.sqrt(2.)
+    moves = [(dx,dy,dx+dy*stride,diagonal if dx and dy else 1.)
+             for dx,dy in ((1,0),(-1,0),(0,1),(0,-1),(1,1),(1,-1),(-1,1),(-1,-1))]
+    scores = [math.inf]*len(strict)
+    parent = [-1]*len(strict)
+    scores[first] = 0.
+    q = [(0., 0., sx, sy, first)]
     while q:
         if time.monotonic() > deadline:
             return [], 'planning_timeout'
-        _, cost, node = heapq.heappop(q)
+        _, cost, x, y, node = heapq.heappop(q)
         if cost != scores[node]:
             continue
-        if node == goal:
-            route = [node]
-            while route[-1] != start:
-                route.append(parent[route[-1]])
+        if node == last:
+            route = []
+            while node >= 0:
+                row, col = divmod(node,stride)
+                route.append((col-1,row-1))
+                node = parent[node]
             return route[::-1], 'obstacle_only_path_preview'
-        x, y = node
-        # Once outside the departure cells, even a diagonal must respect
-        # the original clearance. The destination always uses the strict map.
-        leaving = departure is not None and departure[y,x]
-        base = float(penalty[y,x]) if penalty is not None else 0.
-        for dx, dy in ((1,0),(-1,0),(0,1),(0,-1),(1,1),(1,-1),(-1,1),(-1,-1)):
-            child = (x+dx, y+dy)
-            # Both side cells must be free: a diagonal must not cut a corner.
-            if not free(child,leaving):
+        # After leaving the departure region, no step may re-enter it.
+        usable = allowed if exits is not None and exits[node] else strict
+        for dx, dy, offset, step in moves:
+            child = node+offset
+            if not usable[child]:
                 continue
-            if dx and dy and not (free((x+dx,y),leaving) and free((x,y+dy),leaving)):
+            if dx and dy and not (usable[node+dx] and usable[node+dy*stride]):
                 continue
-            step = math.hypot(dx,dy)
-            if penalty is not None:
-                # Trapezoidal integration weights both ends and both move lengths.
-                step *= 1. + .5*(base + float(penalty[y+dy,x+dx]))
+            if costs is not None:
+                step *= 1. + .5*(costs[node]+costs[child])
             score = cost+step
-            if score < scores.get(child, math.inf):
+            if score < scores[child]:
                 scores[child], parent[child] = score, node
-                heapq.heappush(q, (score+estimate(child), score, child))
+                cx, cy = x+dx, y+dy
+                ax, ay = abs(cx-gx), abs(cy-gy)
+                estimate = max(ax,ay)+(diagonal-1.)*min(ax,ay)
+                heapq.heappush(q, (score+estimate,score,cx,cy,child))
     return [], 'no_collision_free_route'
 
 
 def reachable_direction_goal(grid, start, origin, resolution, position, axis, horizon, budget_s,
-                             *, ground=None, departure=None, penalty=None):
+                             *, ground=None, departure=None, penalty=None, components=None):
     """Pick an observed forward cell in the start's four-connected free region."""
     h,w=grid.shape;x,y=start
     free = grid==0
@@ -152,7 +163,8 @@ def reachable_direction_goal(grid, start, origin, resolution, position, axis, ho
     if not (0<=x<w and 0<=y<h and reachable[y,x]):
         return [],None,'start_in_collision_or_outside_test_area'
     started=time.monotonic()
-    components,_=label(reachable)
+    if components is None:
+        components,_=label(reachable)
     yy,xx=np.nonzero(free & (components==components[y,x]))
     dx=origin[0]+(xx+.5)*resolution-position[0]
     dy=origin[1]+(yy+.5)*resolution-position[1]
@@ -172,12 +184,14 @@ def reachable_direction_goal(grid, start, origin, resolution, position, axis, ho
     return route,goal if route else None,reason
 
 
-def route_diagnostics(grid, start, goal, origin, resolution, *, departure=None):
+def route_diagnostics(grid, start, goal, origin, resolution, *, departure=None, brief=False):
     """Explain a failed search; relaxed searches are diagnostic only, never commands."""
     h,w=grid.shape
     def inside(c):return 0<=c[0]<w and 0<=c[1]<h
     names={-1:'unknown',0:'assumed_usable',50:'clearance',100:'obstacle'}
     def kind(c):return names.get(int(grid[c[1],c[0]]),'invalid') if inside(c) else 'outside'
+    if brief:
+        return dict(start_type=kind(start),goal_type=kind(goal),detail='live_summary')
     def accessible(c):
         x,y=c
         return inside(c) and (grid[y,x]==0 or (departure is not None and departure[y,x]))
@@ -309,6 +323,84 @@ def _clean_cross(coverage, x, y):
                                           coverage[y,x-1], coverage[y,x+1]))
 
 
+
+@dataclass
+class _CloudUpdate:
+    """One isolated observation. No references to mutable map or review state."""
+    s: dict
+    clock: StreamLease
+    mono: float
+    generation: int
+    centre: np.ndarray
+    target: object
+    anchor: object
+    pose: object
+    pose_valid: bool
+    floor_z: float
+    current_voxel_size: float
+    voxel_size: float
+    verified: bool
+    measured_size: object
+
+    def fit(self, a):
+        self.fit_trace = {}
+        self.next_anchor = None
+        # Use the current resolution for Z classification. Retain the
+        # larger historical size only for conservative XY inflation.
+        half = self.current_voxel_size*.5
+        self.ground_band = self.s['ground_tolerance_m']
+        centre = self.centre
+        distance = np.linalg.norm(a[:,:2]-centre, axis=1)
+        in_area = distance <= self.s['preview_radius_m']
+        reach = self.s['preview_radius_m']+self.s['robot_radius_m']+self.voxel_size
+        near_area = distance <= reach
+        mask_radius = self.s.get('preview_assumed_self_radius_m', 0.)
+        if not math.isfinite(mask_radius) or not 0 <= mask_radius <= .6:
+            raise ValueError('invalid_preview_self_mask')
+        if self.pose is not None and mask_radius:
+            outside_self = np.linalg.norm(a[:,:2]-self.pose['position'][:2],axis=1) > mask_radius
+            in_area &= outside_self
+            near_area &= outside_self
+
+        if self.s['ground_model']=='local':
+            started = time.monotonic()
+            focus = None
+            if (self.s['ground_refine_motion_priority'] and self.s.get('footprint_shape')=='rectangle'
+                    and self.pose is not None and self.pose_valid
+                    and abs(self.pose['stamp']-self.clock.last) <= self.s['max_pair_skew_s']):
+                yaw = Rotation.from_quat(self.pose['quaternion']).as_euler('xyz')[2]
+                focus = (self.pose['position'][:2],yaw,self.voxel_size)
+            dz = np.full(len(a),np.nan)
+            supported = np.zeros(len(a),bool)
+            local_dz, support, self.next_anchor, self.ground_fit = estimate_ground(
+                a[near_area], centre, self.anchor, self.s, self.current_voxel_size,
+                focus=focus, trace=self.fit_trace)
+            dz[near_area], supported[near_area] = local_dz, support
+            self.ground_fit['compute_ms'] = (time.monotonic()-started)*1000
+            self.ground_fit['unreferenced_voxels'] = int(np.isnan(dz[in_area]).sum())
+        else:
+            dz = a[:,2] - self.floor_z
+            supported = np.ones(len(a),bool)
+            self.ground_fit = dict(model='fixed',state='fixed')
+        above = dz-half > self.s['robot_envelope_height_m']
+        collision = (dz+half >= self.s['floor_exclusion_m']) & ~above
+        ground = supported & (np.abs(dz) <= self.ground_band) & ~collision
+        low = (dz > self.ground_band) & ~collision & ~above
+        self.out_of_envelope_points = int(above.sum())
+
+        def cells(mask):
+            x, y = np.floor(a[mask,:2]/self.s['grid_resolution_m']).astype(int).T
+            return set(zip(x.tolist(), y.tolist()))
+
+        self.ground = cells(ground & in_area)
+        self.low_returns = cells(low & near_area)
+        self.obstacles = cells(collision & near_area)
+        self.reach = reach
+        self.ground_points = int((ground & in_area).sum())
+        self.display_returns = (a, ground, collision, low, in_area, half)
+        return self
+
+
 class ObstaclePreview:
     def __init__(self, settings, *, latch_direction_goal=False, remote_start=False):
         self.s = settings_check(dict(settings))
@@ -338,6 +430,7 @@ class ObstaclePreview:
         self.restart_required = False
         self.compute_samples = deque(maxlen=200)
         self.fit_samples = deque(maxlen=100)
+        self.generation = 0
         self.reset_mono = -math.inf
         self.roll_count = 0
         self.last_roll_stamp = None
@@ -345,6 +438,7 @@ class ObstaclePreview:
         self._reset_evidence()
 
     def _reset_evidence(self, mono=None, *, keep_hazards=False):
+        self.generation += 1
         self.roll_since = None
         self.fit_trace = {}
         self._break_review()
@@ -622,7 +716,7 @@ class ObstaclePreview:
             self.pose_clock.invalidate(str(exc)); self.last_error = str(exc)
             return False
 
-    def cloud_input(self, stamp, points, frame, mono, voxel_size=None):
+    def cloud_input(self, stamp, points, frame, mono, voxel_size=None, *, executor=None):
         try:
             # ROS can deliver a queued cloud from before the floor/pose reset
             # in the same processing batch. Do not restore old evidence.
@@ -645,109 +739,100 @@ class ObstaclePreview:
             if (target is not None and self.next_anchor is not None and self.voxel_clock.valid(mono)
                     and abs(self.pose['stamp']-self.source_stamp) <= self.s['max_pair_skew_s']):
                 anchor = self.next_anchor
-            self.voxel_clock.observe(stamp, frame, mono)
-            if target is not None and not self.voxel_clock.valid(mono):
+            # Keep the published deadline tied to the published layers.
+            clock = copy(self.voxel_clock)
+            try:
+                clock.observe(stamp, frame, mono)
+            except ValueError:
+                self.voxel_clock.restart_required |= clock.restart_required
+                raise
+            if not clock.valid(mono):
                 raise ValueError('native_input_timeout')
-            self.source_stamp = stamp
-            self.received_points = len(a)
+            current_size, retained_size = self.current_voxel_size, self.voxel_size
+            verified = self.voxel_size_verified
             if voxel_size is not None:
                 if not math.isfinite(voxel_size) or not .005 <= voxel_size <= 1:
                     raise ValueError('invalid_voxel_size')
-                if self.current_voxel_size != voxel_size:
+                if current_size != voxel_size:
                     self.floor_samples.clear()
-                self.current_voxel_size = float(voxel_size)
-                # A size change changes the swept volume; keep the larger size
-                # for old obstacle cells too until an explicit test-area reset.
-                if not self.voxel_size_verified and not self.hazard_stamps:
-                    self.voxel_size = float(voxel_size)
-                    self.voxel_size_verified = True
+                    self.voxel_clock.invalidate()
+                current_size = float(voxel_size)
+                if not verified and not self.hazard_stamps:
+                    retained_size = current_size
+                    verified = True
                 else:
-                    self.voxel_size = max(self.voxel_size, float(voxel_size))
+                    retained_size = max(retained_size, current_size)
             if self.floor_z is None or self.area_centre is None:
+                self.voxel_clock, self.source_stamp = clock, stamp
+                self.received_points = len(a)
+                self.current_voxel_size, self.voxel_size = current_size, retained_size
+                self.voxel_size_verified = verified
                 if self.floor_source == 'searching':
                     self._initialize_floor(a, stamp)
                 else:
                     self.voxel_clock.invalidate()
                     self.last_error = 'click_floor_to_declare_flat_test_area'
                 return False
-            # Use the current resolution for Z classification. Retain the
-            # larger historical size only for conservative XY inflation.
-            half = self.current_voxel_size*.5
-            self.ground_band = self.s['ground_tolerance_m']
-            centre = self.area_centre if target is None else target[:2]
-            distance = np.linalg.norm(a[:,:2]-centre, axis=1)
-            in_area = distance <= self.s['preview_radius_m']
-            reach = self.s['preview_radius_m']+self.s['robot_radius_m']+self.voxel_size
-            near_area = distance <= reach
-            mask_radius = self.s.get('preview_assumed_self_radius_m', 0.)
-            if not math.isfinite(mask_radius) or not 0 <= mask_radius <= .6:
-                raise ValueError('invalid_preview_self_mask')
-            if self.pose is not None and mask_radius:
-                outside_self = np.linalg.norm(a[:,:2]-self.pose['position'][:2],axis=1) > mask_radius
-                in_area &= outside_self
-                near_area &= outside_self
+            update = _CloudUpdate(
+                self.s, clock, mono, self.generation, self.area_centre if target is None else target[:2],
+                target, anchor, self.pose, self.pose_clock.valid(mono), self.floor_z,
+                current_size, retained_size, verified, voxel_size)
+            if executor is not None:
+                return executor.submit(update.fit, a)
+            return self.commit_cloud(update.fit(a), mono)
+        except ValueError as exc:
+            self._reject_cloud(exc)
+            return False
 
-            if self.s['ground_model']=='local':
-                started = time.monotonic()
-                focus = None
-                if (self.s['ground_refine_motion_priority'] and self.s.get('footprint_shape')=='rectangle'
-                        and self.pose is not None and self.pose_clock.valid(mono)
-                        and abs(self.pose['stamp']-stamp) <= self.s['max_pair_skew_s']):
-                    yaw = Rotation.from_quat(self.pose['quaternion']).as_euler('xyz')[2]
-                    focus = (self.pose['position'][:2],yaw,self.voxel_size)
-                self.fit_trace = {}
-                dz = np.full(len(a),np.nan)
-                supported = np.zeros(len(a),bool)
-                local_dz, support, self.next_anchor, self.ground_fit = estimate_ground(
-                    a[near_area], centre, anchor, self.s, self.current_voxel_size,
-                    focus=focus, trace=self.fit_trace)
-                dz[near_area], supported[near_area] = local_dz, support
-                self.ground_fit['compute_ms'] = (time.monotonic()-started)*1000
+    def _reject_cloud(self, exc):
+        self.floor_samples.clear()
+        self._break_review()
+        self.voxel_clock.invalidate()
+        self.last_error = str(exc)
+
+    def commit_cloud(self, update, now):
+        """Only the planner thread publishes layers and their original lease."""
+        if update.generation != self.generation or update.mono <= self.reset_mono:
+            return False
+        try:
+            if not update.clock.valid(now):
+                raise ValueError('native_input_timeout')
+            stamp = update.clock.last
+            self.ground_fit = update.ground_fit
+            if update.target is not None:
+                self._commit_roll(update.target, update.anchor, update.reach, stamp)
+            if 'compute_ms' in self.ground_fit:
                 self.fit_samples.append(self.ground_fit['compute_ms'])
                 self.ground_fit['compute_p95_ms'] = float(np.quantile(self.fit_samples,.95))
                 self.ground_fit['compute_samples'] = len(self.fit_samples)
-                self.ground_fit['unreferenced_voxels'] = int(np.isnan(dz[in_area]).sum())
-            else:
-                dz = a[:,2] - self.floor_z
-                supported = np.ones(len(a),bool)
-                self.ground_fit = dict(model='fixed',state='fixed')
-            above = dz-half > self.s['robot_envelope_height_m']
-            collision = (dz+half >= self.s['floor_exclusion_m']) & ~above
-            ground = supported & (np.abs(dz) <= self.ground_band) & ~collision
-            low = (dz > self.ground_band) & ~collision & ~above
-            self.out_of_envelope_points = int(above.sum())
-
-            def cells(mask):
-                return set(map(tuple, np.floor(a[mask,:2]/self.s['grid_resolution_m']).astype(int)))
-
-            ground_cells = cells(ground & in_area)
-            low_cells = cells(low & near_area)
-            obstacles = cells(collision & near_area)
-            # Only this consumer thread reads/writes the map. Commit once the
-            # new layers are ready; never union old ground into a new snapshot.
-            if target is not None:
-                self._commit_roll(target, anchor, reach, stamp)
-            self.ground_points = int((ground & in_area).sum())
+            self.voxel_clock = update.clock
+            self.source_stamp = stamp
+            self.current_voxel_size = update.current_voxel_size
+            self.voxel_size = update.voxel_size
+            self.voxel_size_verified = update.verified
+            self.next_anchor = update.next_anchor
+            self.fit_trace = update.fit_trace
+            self.ground_band = update.ground_band
+            self.out_of_envelope_points = update.out_of_envelope_points
+            self.ground_points = update.ground_points
             self._projection = None
-            # Display only. Keep the exact masks for this cloud, never feed
-            # rendering heights back into classification or collision checks.
-            self.display_returns = (a, ground, collision, low, in_area, half)
-            self.ground = ground_cells
-            self.low_returns = low_cells
-            hazards = obstacles | self.low_returns
+            self.display_returns = update.display_returns
+            a = self.display_returns[0]
+            self.received_points = len(a)
+            self.ground = update.ground
+            self.low_returns = update.low_returns
+            hazards = update.obstacles | self.low_returns
             self.hazard_stamps.update(dict.fromkeys(hazards, stamp))
             if self.s['history_ground_review'] and self.s.get('use_latest_voxel_snapshot'):
-                self._prepare_review(a,stamp,mono,hazards,voxel_size)
+                self._prepare_review(a,stamp,update.mono,hazards,update.measured_size)
             if self.s.get('use_latest_voxel_snapshot',False):
-                self.obstacles = obstacles
+                self.obstacles = update.obstacles
             else:
-                self.obstacles.update(obstacles)
+                self.obstacles.update(update.obstacles)
             self.last_error = None
             return True
         except ValueError as exc:
-            self.floor_samples.clear()
-            self._break_review()
-            self.voxel_clock.invalidate(str(exc)); self.last_error = str(exc)
+            self._reject_cloud(exc)
             return False
 
     def _project_evidence(self, shape, origin, res, radius):
@@ -939,9 +1024,20 @@ class ObstaclePreview:
         edt_start = time.monotonic()
         edt, penalty = route_cost_field(blocked, grid, self.s)
         out['edt'] = dict(compute_ms=round((time.monotonic()-edt_start)*1000, 3))
+        search_start = time.monotonic()
+        components = None
+        # A valid diagonal always has a four-connected alternative. Reject
+        # disconnected targets before spending the budget exhausting A*.
+        # The one-way departure exception still goes through the full search.
+        if (self.direction is not None and departure is None
+                and out['requested_goal_evidence']=='ground_candidate'
+                and grid[start[1],start[0]] == 0):
+            components,_ = label(grid==0)
         # A declared start is a departure exception, never a destination.
         if out['requested_goal_evidence']=='assumed_start':
             route, reason = [], 'goal_ground_unobserved'
+        elif components is not None and components[start[1],start[0]] != components[goal[1],goal[0]]:
+            route, reason = [], 'no_collision_free_route'
         else:
             route, reason = astar((grid!=0), start, goal, self.s['planning_budget_s'],
                                   departure=departure, penalty=penalty)
@@ -953,7 +1049,7 @@ class ObstaclePreview:
                     grid,start,origin,res,pos[:2],axis/norm,
                     min(norm,self.s['goal_distance_m']) if self.latch_direction_goal else self.s['goal_distance_m'],
                     self.s['planning_budget_s'],
-                    ground=ground, departure=departure, penalty=penalty)
+                    ground=ground, departure=departure, penalty=penalty,components=components)
                 if local_goal is not None:
                     goal=local_goal
                     out['goal']=(origin+(np.asarray(goal)+.5)*res).tolist()
@@ -961,6 +1057,7 @@ class ObstaclePreview:
                 else:
                     out['goal']=None
                     out['goal_selection']='none'
+        out['search_ms'] = round(1000*(time.monotonic()-search_start), 2)
         if route:
             rx, ry = np.asarray(route, dtype=int).T
             out['edt'].update(min_distance_m=float(edt[ry,rx].min()),
@@ -1014,7 +1111,7 @@ class ObstaclePreview:
                     reason = 'start_clearance_route_only'
         out['reason'] = reason
         if not route:
-            out['route_diagnostic']=route_diagnostics(grid,start,goal,origin,res,departure=departure)
+            out['route_diagnostic']=route_diagnostics(grid,start,goal,origin,res,departure=departure,brief=self.remote_start)
         self.compute_samples.append((time.monotonic()-started)*1000)
         out['planning_p95_ms'] = float(np.quantile(self.compute_samples,.95))
         return out

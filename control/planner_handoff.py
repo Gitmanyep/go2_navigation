@@ -4,6 +4,7 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import select
 import signal
 import socket
 import threading
@@ -55,7 +56,9 @@ class Handoff:
         self.client, self.link, self.shutdown = client, link, shutdown
         self.gate = RemoteHandoff()
         self.lock = threading.Lock()
-        self.wake = threading.Event()
+        self._notify = None
+        self.received_at = None
+        self.stop_detail = None
         self.packet = {}
         self.next_send = 0.
         self.last_status = None
@@ -70,7 +73,11 @@ class Handoff:
             self.gate.observe_lowstate(msg, time.monotonic())
             if was_requested != self.gate.tracking_requested:
                 self.cancel_reason = None if self.gate.tracking_requested else self.gate.reason
-                self.wake.set()
+                if self._notify is not None:
+                    try:
+                        self._notify.send(b'!')
+                    except BlockingIOError:
+                        pass  # An unread notification already wakes select.
 
     def request_time(self):
         with self.lock:
@@ -80,9 +87,17 @@ class Handoff:
             return None
 
     def cancel(self, reason):
+        # Freeze both deadlines BEFORE zero/stop/ownership RPCs. Do no I/O
+        # until the stop has been attempted.
+        decision = time.monotonic()
+        old_deadline = self.client.arm_deadline if self.client.armed else None
         with self.lock:
             self.gate.cancel(reason)
         release(self.client)
+        self.stop_detail = dict(reason=reason, decision=decision, released=time.monotonic(),
+                                active_deadline=old_deadline, packet_deadline=self.packet.get('deadline'),
+                                received=self.received_at, packet_started=self.packet.get('started'),
+                                packet_reason=self.packet.get('reason'))
         # A gesture during a blocking release cannot re-arm the next cycle.
         with self.lock:
             self.gate.cancel(reason)
@@ -99,6 +114,7 @@ class Handoff:
                 return
             if not data:
                 raise ConnectionError('planner_disconnected')
+            self.received_at = time.monotonic()
             packet = json.loads(data)
             if packet['started'] <= self.packet.get('started', -1):
                 raise ValueError('planner_replay')
@@ -190,22 +206,43 @@ class Handoff:
         if plan == 'ready' and checked_twist(self.packet, time.monotonic()) is None:
             plan = 'plan_expired'
         status = (state, reason, plan, pressed_at, requested_at)
-        if status != self.last_status:
+        if status != self.last_status or self.stop_detail is not None:
             self.last_status = status
-            message = json.dumps(dict(monotonic=time.monotonic(), owner=state, remote=reason,
-                                      plan=plan, pressed_at=pressed_at, requested_at=requested_at),
-                                 allow_nan=False)
-            self.link.send(message.encode('utf-8'))
-            print(message, flush=True)
+            record = dict(monotonic=time.monotonic(), owner=state, remote=reason,
+                          plan=plan, pressed_at=pressed_at, requested_at=requested_at)
+            self.link.send(json.dumps(record, allow_nan=False).encode('utf-8'))
+            if self.stop_detail is not None:
+                record['stop'] = self.stop_detail
+                self.stop_detail = None
+            print(json.dumps(record, allow_nan=False), flush=True)
+
+    def _wait(self, reader):
+        # Plan packets and remote transitions wake the same wait. Keep the
+        # watchdog tick for silence, shutdown, RPC cadence and lease expiry.
+        timeout = .01
+        if self.client.armed:
+            remaining = min(self.client.arm_deadline, self.next_send) - time.monotonic()
+            timeout = min(timeout, max(0., remaining))
+        ready, _, _ = select.select([self.link, reader], [], [], timeout)
+        if reader in ready:
+            reader.recv(4096)
 
     def run(self):
         self.link.setblocking(False)
         try:
-            while not self.shutdown():
-                self.wake.clear()
-                self.step()
-                self.report()
-                self.wake.wait(.01)
+            reader, writer = socket.socketpair()
+            with reader, writer:
+                writer.setblocking(False)
+                with self.lock:
+                    self._notify = writer
+                try:
+                    while not self.shutdown():
+                        self.step()
+                        self.report()
+                        self._wait(reader)
+                finally:
+                    with self.lock:
+                        self._notify = None
         finally:
             self.cancel('worker_exit')
 

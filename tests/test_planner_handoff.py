@@ -1,6 +1,7 @@
 """Control-only regressions. No ROS, DDS, point clouds or robot connection."""
 import json
 from pathlib import Path
+import select
 import socket
 import struct
 import sys
@@ -151,6 +152,46 @@ class HandoffTests(unittest.TestCase):
     def plan(self, t, reason='ready', requested_at=1.3):
         data = dict(started=t, deadline=t+.25, reason=reason, twist=[.1, 0.],requested_at=requested_at)
         self.tx.send(json.dumps(data).encode())
+
+    def test_wait_wakes_on_planner_and_remote_without_consuming_plans(self):
+        reader, writer = socket.socketpair()
+        with reader, writer:
+            writer.setblocking(False)
+            self.controller._notify = writer
+            self.plan(self.now)
+            with patch('planner_handoff.select.select', wraps=select.select) as wait:
+                self.controller._wait(reader)
+                wait.assert_called_once_with([self.controller.link,reader],[],[],.01)
+            self.controller.step()
+            self.assertTrue(self.client.armed)
+            self.controller.observe(lowstate(1,Y))
+            self.assertIn(reader,select.select([reader],[],[],0)[0])
+            self.controller._wait(reader)
+            self.assertEqual(select.select([reader],[],[],0)[0],[])
+            self.controller.step()
+            self.assertFalse(self.client.api_owned)
+
+    def test_renewal_does_not_revive_expired_ownership(self):
+        self.plan(self.now)
+        self.controller.step()
+        expiry = self.client.arm_deadline
+        self.now = expiry + .001
+        self.plan(self.now)
+        self.controller.step()
+        self.assertFalse(self.client.api_owned)
+        detail = self.controller.stop_detail
+        self.assertEqual(detail['decision'],self.now)
+        self.assertEqual(detail['active_deadline'],expiry)
+        self.assertGreater(detail['packet_deadline'],detail['decision'])
+
+    def test_packet_with_four_ms_left_can_renew_before_expiry(self):
+        self.plan(self.now)
+        self.controller.step()
+        self.now = self.client.arm_deadline - .00428
+        self.plan(self.now)
+        self.controller.step()
+        self.assertTrue(self.client.armed)
+        self.assertAlmostEqual(self.client.arm_deadline,self.now+.25)
 
     def test_only_acknowledged_request_can_arm(self):
         self.plan(1.305, requested_at=None)

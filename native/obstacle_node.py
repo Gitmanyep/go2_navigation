@@ -1,6 +1,7 @@
 """ROS planner. A paired live worker can receive checked plans via a private fd."""
 import argparse
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 import json
 import math
 import socket
@@ -46,6 +47,13 @@ def sweep_failure(snap):
             zone_distance_m=math.dist(cell,centre) if centre is not None else None,
             whole_cell_in_zone=inside)
     return result
+
+
+def direction_receipt(received, now, age, timeout):
+    """ROS age already includes the time spent in the callback queue."""
+    if not math.isfinite(age) or age < -.05 or age > timeout:
+        raise ValueError('direction_timestamp_invalid')
+    return min(received, now - max(0., age))
 
 
 def check_delay(start, now, latest, events):
@@ -108,8 +116,18 @@ def main():
         rospy.Subscriber('/go2/obstacle_preview/goal_input',PoseStamped,lambda m:submit('goal',m),queue_size=1),
         rospy.Subscriber('/go2/navigation/direction',String,lambda m:submit('direction',m),queue_size=1)]
     next_report=0.;last_input_error=None;direction_seq={}
+    # Keep exactly one fit in flight. Incoming clouds overwrite a single
+    # latest slot, never an unbounded executor queue.
+    fitter=ThreadPoolExecutor(max_workers=1,thread_name_prefix='ground') if link else None
+    pending=None
+    fit_start=None
+
+    def fit_done(_):
+        with wake:
+            wake.notify()
+
     def input_one(item):
-        nonlocal last_input_error,metadata
+        nonlocal last_input_error,metadata,pending,fit_start
         kind,m,mono=item
         error=None
         try:
@@ -119,11 +137,16 @@ def main():
                                          [q.x,q.y,q.z,q.w],m.header.frame_id,m.child_frame_id,mono):
                     raise ValueError(engine.last_error)
             elif kind=='cloud':
+                fit_start=time.monotonic()
                 if len(m.data)>32000000:raise ValueError('oversized_voxel_message')
                 info=metadata.get('details',{}).get('voxel_decoded',{})
                 size=info.get('resolution_m') if info.get('frame')==m.header.frame_id else None
                 initializing=engine.floor_source=='searching'
-                engine.cloud_input(m.header.stamp.to_sec(),pointcloud_xyz(m),m.header.frame_id,mono,size)
+                result=engine.cloud_input(m.header.stamp.to_sec(),pointcloud_xyz(m),
+                                          m.header.frame_id,mono,size,executor=fitter)
+                if fitter and result:
+                    pending=result
+                    pending.add_done_callback(fit_done)
                 if initializing and engine.floor_source=='auto':
                     inputs.write(json.dumps(dict(kind='auto_floor',mono=engine.reset_mono,
                         anchor_xyz=engine.ground_anchor.tolist(),area_centre=engine.area_centre.tolist(),
@@ -139,13 +162,14 @@ def main():
                 d=json.loads(m.data)
                 if d.get('source_id')!='operator' or d.get('frame_id')!='body' or d.get('kind')!='direction':
                     raise ValueError('operator_body_direction_required')
+                now=time.monotonic()
                 age=rospy.Time.now().to_sec()-float(d['stamp_sec'])
-                if age<-.05 or age>settings['direction_timeout_s']:raise ValueError('direction_timestamp_invalid')
+                receipt=direction_receipt(mono,now,age,settings['direction_timeout_s'])
                 key=(d['source_id'],d['session_id']);seq=d['seq']
                 if type(seq) is not int or seq<=direction_seq.get(key,-1):raise ValueError('direction_replay')
                 if len(direction_seq)>100:raise ValueError('too_many_direction_sessions')
                 direction_seq[key]=seq
-                engine.set_direction(d['vector'] if d.get('valid') else [0,0,0],mono-max(0.,age))
+                engine.set_direction(d['vector'] if d.get('valid') else [0,0,0],receipt)
         except (ValueError,KeyError,TypeError) as exc:
             error=last_input_error=kind+':'+str(exc)
             if kind=='cloud':engine.voxel_clock.invalidate(last_input_error)
@@ -171,29 +195,40 @@ def main():
                 # A new cloud or operator input can advance the next check.
                 # Odom alone is sampled at 10 Hz. Never catch up missed ticks.
                 while not rospy.is_shutdown():
+                    if pending is not None and pending.done():break
                     delay=check_delay(start,time.monotonic(),latest,events)
                     if delay<=0:break
                     wake.wait(delay)
                 if rospy.is_shutdown():break
                 start=time.monotonic()
                 batch=dict(latest);latest.clear();commands=list(events);events.clear();dropped=dict(drops)
+                if pending is not None and 'cloud' in batch:
+                    latest['cloud']=batch.pop('cloud')
             last_input_error=None
             for k in ('odom','metadata'):
                 if k in batch:input_one(batch[k])
             for e in commands:
                 if e[0]=='floor':input_one(e)
             map_ms=None
+            if pending is not None and pending.done():
+                try:
+                    engine.commit_cloud(pending.result(),time.monotonic())
+                except (ValueError,KeyError,TypeError) as exc:
+                    engine._reject_cloud(exc)
+                    last_input_error='cloud:'+str(exc)
+                pending=None
+                map_ms=round(1000*(time.monotonic()-fit_start),2)
             if 'cloud' in batch:
-                update_start=time.monotonic()
                 input_one(batch['cloud'])
-                map_ms=round(1000*(time.monotonic()-update_start),2)
-                # Ground fitting can span several odometry callbacks. Retain
-                # actual receipt times. Ordinary movement only requests a roll.
-                with wake:
-                    newer_pose=latest.pop('odom',None)
-                    if 'direction' in latest and not events and not commands:
-                        batch['direction']=latest.pop('direction')
-                if newer_pose is not None:input_one(newer_pose)
+                if pending is None:
+                    map_ms=round(1000*(time.monotonic()-fit_start),2)
+                    # Standalone preview and initial floor selection still
+                    # run synchronously. Sample arrivals during that work.
+                    with wake:
+                        newer_pose=latest.pop('odom',None)
+                        if 'direction' in latest and not events and not commands:
+                            batch['direction']=latest.pop('direction')
+                    if newer_pose is not None:input_one(newer_pose)
             if 'direction' in batch:input_one(batch['direction'])
             for e in commands:
                 if e[0]!='floor':input_one(e)
@@ -225,6 +260,10 @@ def main():
             computed=time.monotonic()
             if link:
                 packet=plan_packet(engine,snap,plan_start,last_input_error or engine.zone_error)
+                # A completed replacement takes priority over a positive
+                # decision on its predecessor. Never suppress a veto.
+                if packet['reason']=='ready' and pending is not None and pending.done():
+                    continue
                 packet['requested_at']=requested_at
                 link.send(json.dumps(packet,allow_nan=False).encode())
                 sent=time.monotonic()
@@ -234,7 +273,8 @@ def main():
             timing=dict(mono=sent,source_stamp=snap['source_stamp'],reason=snap['reason'],
                         roll_pending=snap['roll_pending'],roll_count=snap['roll_count'],
                         interval_ms=round(1000*(sent-previous_send),2) if previous_send is not None else None,
-                        cloud_update_ms=map_ms,check_ms=round(1000*(computed-plan_start),2),
+                        cloud_update_ms=map_ms,fit_pending=pending is not None,
+                        check_ms=round(1000*(computed-plan_start),2),
                         pose_left_ms=remaining_ms(engine.pose_clock.deadline,sent),
                         voxel_left_ms=remaining_ms(engine.voxel_clock.deadline,sent),
                         direction_left_ms=remaining_ms(engine.direction[1],sent) if engine.direction is not None else None)
@@ -257,6 +297,7 @@ def main():
             # to persist a failure, even if it lasts for only a single check.
             if 'edt' in snap:
                 timing['edt'] = snap['edt']
+                timing['search_ms'] = snap['search_ms']
             if 'pursuit' in snap:
                 timing['pursuit'] = snap['pursuit']
             failure=sweep_failure(snap)
@@ -367,6 +408,7 @@ def main():
     finally:
         if link:
             link.close()
+        if fitter:fitter.shutdown(wait=True)
         visuals.close()
         for sub in subs:sub.unregister()
         log.close();inputs.close();timings.close()

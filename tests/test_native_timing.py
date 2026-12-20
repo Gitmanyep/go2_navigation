@@ -1,11 +1,12 @@
 """Timing arithmetic and recorded diagnostics only. No ROS, SDK or scenes."""
 import json
 from pathlib import Path
+from types import SimpleNamespace
 import unittest
 
 import numpy as np
 
-from native.obstacle_node import check_delay, remaining_ms, sweep_failure
+from native.obstacle_node import direction_receipt, check_delay, remaining_ms, sweep_failure
 from native.footprint_sweep import refinement_tiers
 from native.obstacle_plan import (ObstaclePreview, StreamLease, _review_complete,
                                   _review_continues, _clean_support)
@@ -73,6 +74,18 @@ class WindowTimingTests(unittest.TestCase):
         self.crossed=1825.050581145
         self.stamp=1797342781.361665
         self.received=1825.169470513
+
+    def test_pending_fit_cannot_publish_after_reset_or_expiry(self):
+        e = self.e
+        clock = StreamLease(.5)
+        clock.observe(self.stamp,'odom',self.received)
+        pending = SimpleNamespace(generation=e.generation, mono=self.received, clock=clock)
+        self.assertFalse(e.commit_cloud(pending, 1826.409461404))
+        self.assertEqual(e.last_error,'native_input_timeout')
+        self.assertFalse(e.voxel_clock.valid(self.received))
+        e._reset_evidence(self.crossed)
+        self.assertFalse(e.commit_cloud(pending,self.received))
+        self.assertFalse(e.voxel_clock.valid(self.received))
 
     def test_motion_does_not_revoke_or_extend_snapshot(self):
         e=self.e
@@ -146,6 +159,17 @@ class NavigationTimingTests(unittest.TestCase):
     def test_no_block_record_when_unchecked_or_clear(self):
         for state in ('not_checked','circle_mode','clear'):
             self.assertIsNone(sweep_failure(dict(sweep=dict(state=state))))
+
+    def test_queue_time_is_charged_once(self):
+        # 201810 timing window. Age includes local waiting, even if the
+        # direction was already queued when the ground fit started.
+        received, now = 3687.294704288, 3687.436520786
+        self.assertAlmostEqual(direction_receipt(received,now,now-received,.5),received)
+        self.assertAlmostEqual(direction_receipt(received,now,.25,.5),now-.25)
+        self.assertEqual(direction_receipt(received,now,-.01,.5),received)
+        for age in (float('nan'),float('inf'),-.051,.501):
+            with self.assertRaisesRegex(ValueError,'direction_timestamp_invalid'):
+                direction_receipt(received,now,age,.5)
 
     def test_odometry_does_not_flood_checks(self):
         self.assertAlmostEqual(check_delay(0., .02, {'odom'}, ()), .08)
