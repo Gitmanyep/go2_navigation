@@ -103,6 +103,83 @@ def route_metrics(route, penalty, res):
                 cost_m=round(float(steps @ (1.+.5*(prices[:-1]+prices[1:]))),4))
 
 
+def _midline_shift(left, right):
+    """Signed displacement from a route cell towards the middle of two sides."""
+    return np.where(np.isfinite(left) & np.isfinite(right),
+                    (np.where(np.isfinite(left),left,0.)-np.where(np.isfinite(right),right,0.))*.5,
+                    0.)
+
+
+def center_route(route, grid, hazards, res):
+    """Small lateral moves within the chosen channel. Never search a new passage."""
+    if len(route)<4 or res>.20:
+        return route
+    cells = np.asarray(route,dtype=int)
+    n = len(cells)
+    idx = np.arange(n)
+    # Use a short chord to avoid flipping the normal on staircase steps.
+    tangent = cells[np.minimum(idx+3,n-1)] - cells[np.maximum(idx-3,0)]
+    axis = np.argmax(np.abs(tangent),axis=1)
+    sign = np.sign(tangent[idx,axis])
+    normal = np.column_stack((-axis,1-axis))*sign[:,None]
+    # Measure the nearest hazardous column on both sides. The projection
+    # of one grid step onto the true normal cancels in the midpoint.
+    limit = min(32,int(1./res))
+    steps = np.arange(1,limit+1)
+    h,w = grid.shape
+    def sides(direction):
+        x,y = (cells[:,None,:]+direction*normal[:,None,:]*steps[None,:,None]).transpose(2,0,1)
+        inside = (x>=0)&(x<w)&(y>=0)&(y<h)
+        return np.min(np.where(inside & hazards[y.clip(0,h-1),x.clip(0,w-1)],steps,np.inf),axis=1)
+    distance = _midline_shift(sides(1),sides(-1))
+    distance[[0,-1]]=0.
+    if not np.any(abs(distance)>.5):
+        return route
+    # Up to two cells towards the midpoint. Moving farther requires
+    # subsequent planning cycles. Every intermediate cell must be free.
+    k = min(2,int(.20/res))
+    offsets = np.arange(k+1)[None,:]*np.sign(distance[:,None]).astype(int)
+    choices = cells[:,None,:]+offsets[:,:,None]*normal[:,None,:]
+    x,y = choices.transpose(2,0,1)
+    valid = (x>=0)&(x<w)&(y>=0)&(y<h)
+    x,y = x.clip(0,w-1),y.clip(0,h-1)
+    valid &= grid[y,x]==0
+    valid = np.logical_and.accumulate(valid,axis=1)
+    valid &= abs(offsets)<=np.ceil(abs(distance[:,None]))
+    # Dynamic programming over the narrow set of alternatives. Preserve
+    # eight-connectivity, direction of progress and both diagonal side cells.
+    delta = choices[1:,None,:,:]-choices[:-1,:,None,:]
+    allowed = (np.max(abs(delta),axis=3)==1)
+    allowed &= np.sum(delta*np.diff(cells,axis=0)[:,None,None,:],axis=3)>=0
+    allowed &= grid[y[:-1,:,None],x[1:,None,:]]==0
+    allowed &= grid[y[1:,None,:],x[:-1,:,None]]==0
+    edge = np.sqrt(np.sum(delta**2,axis=3))
+    change = delta-np.diff(cells,axis=0)[:,None,None,:]
+    edge += .12*np.sum(change**2,axis=3)
+    error = .45*np.abs(distance[:,None]-offsets)+.04*abs(offsets)
+    cost = np.where(allowed & valid[1:,None,:],edge+error[1:,None,:],np.inf)
+    best = np.full(k+1,np.inf)
+    best[0]=0.
+    parents = []
+    for step in cost:
+        totals = best[:,None]+step
+        parents.append(totals.argmin(axis=0))
+        best = totals.min(axis=0)
+    if not np.isfinite(best[0]):
+        return route
+    index = np.zeros(n,int)
+    for i in range(n-2,-1,-1):
+        index[i]=parents[i][index[i+1]]
+    result = choices[idx,index]
+    if np.array_equal(result,cells):
+        return route
+    length = np.linalg.norm(np.diff(result,axis=0),axis=1).sum()
+    if length>1.08*np.linalg.norm(np.diff(cells,axis=0),axis=1).sum():
+        return route
+    adjusted = list(map(tuple,result.tolist()))
+    return adjusted if len(set(adjusted))==n else route
+
+
 def _goal_score(progress, lateral, penalty):
     # Bound the preference to 20 cm of forward progress even for tuned weights.
     return progress - lateral - .20*np.minimum(penalty, 1.)
@@ -1134,13 +1211,20 @@ class ObstaclePreview:
                 else:
                     out['goal']=None
                     out['goal_selection']='none'
+        out['search_ms'] = round(1000*(time.monotonic()-search_start), 2)
+        before_center = time.monotonic()
+        original = route
+        if route and departure is None and self.s.get('footprint_shape')=='rectangle':
+            route = center_route(original,grid,obstacle | uncertain,res)
         out['route_metrics'] = route_metrics(route,penalty,res)
+        out['centering'] = dict(changed=route is not original,
+            raw_metrics=route_metrics(original,penalty,res) if route is not original else out['route_metrics'],
+            compute_ms=round(1000*(time.monotonic()-before_center),3))
         # Consumer is isolated from planning. All arrays belong to this snapshot.
         self.corridor_sample = dict(start=tuple(map(int,start)), goal=tuple(map(int,goal)),
             penalty=penalty, departure=departure, selected=out['route_metrics'],
             selection=out.get('goal_selection','desired'), requested_xy=target.tolist(),
             low=low, unresolved=unresolved, inside=inside)
-        out['search_ms'] = round(1000*(time.monotonic()-search_start), 2)
         if route:
             rx, ry = np.asarray(route, dtype=int).T
             out['edt'].update(min_distance_m=float(edt[ry,rx].min()),
@@ -1148,6 +1232,8 @@ class ObstaclePreview:
                               mean_penalty=float(penalty[ry,rx].mean()))
             path = [list(origin+(np.asarray(c)+.5)*res)+[self.floor_z+self.voxel_size*.5+.04] for c in route]
             out['path'] = path
+            if route is not original:
+                out['centering']['raw_xy'] = (origin+(np.asarray(original)+.5)*res).tolist()
             out['planned_distance_m'] = float(np.linalg.norm(np.asarray(path[-1][:2])-pos[:2]))
             if len(path)>1:
                 if self.s.get('footprint_shape')=='rectangle':
@@ -1158,7 +1244,8 @@ class ObstaclePreview:
                             xy=xy, inside=inside, ground=ground, obstacle=obstacle,
                             low=low, unresolved=unresolved, declared=declared)
                     sweep, visual, pursuit = select_arc(
-                        self.s, path, pos[:2], yaw, xy[obstacle | uncertain], evaluate)
+                        self.s, path, pos[:2], yaw, xy[obstacle | uncertain], evaluate,
+                        voxel_size=self.voxel_size)
                     out['pursuit'] = pursuit
                     # Forward only the exact twist checked by the selected sweep.
                     speed, rate = sweep.get('requested_candidate', (0.,0.))

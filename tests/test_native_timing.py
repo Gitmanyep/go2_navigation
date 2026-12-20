@@ -161,6 +161,36 @@ class NavigationTimingTests(unittest.TestCase):
         for state in ('not_checked','circle_mode','clear'):
             self.assertIsNone(sweep_failure(dict(sweep=dict(state=state))))
 
+    def test_balance_cost_is_symmetric_and_bounded(self):
+        from native.obstacle_plan import _midline_shift
+        from native.pure_pursuit import _balance_cost
+        self.assertEqual(_midline_shift(.30,.50),-.10)
+        self.assertEqual(_midline_shift(.50,.30),.10)
+        self.assertEqual(_midline_shift(.30,np.inf),0.)
+        self.assertEqual(_balance_cost(.10,.10),0.)
+        self.assertEqual(_balance_cost(np.inf,.10),0.)
+        self.assertAlmostEqual(_balance_cost(.10,.30),_balance_cost(.30,.10))
+        self.assertLessEqual(_balance_cost(.10,.90),.12)
+
+    def test_225318_left_obstacle_projection(self):
+        from native.pure_pursuit import _side_gaps
+        # First block at mono 1779.02 in the real 225318 run.
+        yaw = 3.1095119598820737
+        dx,dy = -3.45+3.1015608310699463, -.85+.56194007396698
+        c,s = np.cos(yaw),np.sin(yaw)
+        l,r = _side_gaps(c*dx+s*dy,c*dy-s*dx,.335,.18,.075*(abs(c)+abs(s)))
+        self.assertAlmostEqual(l,.042,delta=.002)
+        self.assertTrue(np.isinf(r))
+
+    def test_measured_offset_from_225318_reference(self):
+        from native.obstacle_node import lateral_error
+        reference=[[-1.75,-.65],[-5.05,-.35]]
+        # Relative to the logged straight chord, not an inferred full path.
+        pos=[-3.1015608310699463,-.56194007396698]
+        self.assertAlmostEqual(lateral_error(pos,reference),.0348,delta=.001)
+        self.assertAlmostEqual(lateral_error(pos,reference[::-1]),-.0348,delta=.001)
+        self.assertIsNone(lateral_error(pos,[pos,pos]))
+
     def test_223106_expired_packet_is_not_ready(self):
         packet=dict(started=537.510558222,deadline=537.5466686499082,
                     requested_at=None,reason='ready')

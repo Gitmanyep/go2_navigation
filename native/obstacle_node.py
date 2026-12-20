@@ -82,6 +82,62 @@ def encode_plan(packet):
     return packet, data
 
 
+def lateral_error(position, reference):
+    """Signed cross-track error to the nearest nonzero segment, left positive."""
+    points = np.asarray(reference,float)
+    if len(points)<2:
+        return None
+    d = np.diff(points,axis=0)
+    length2 = np.sum(d*d,axis=1)
+    keep = length2>1e-12
+    if not keep.any():
+        return None
+    d, length2 = d[keep],length2[keep]
+    delta = np.asarray(position)-points[:-1][keep]
+    u = np.clip(np.sum(delta*d,axis=1)/length2,0.,1.)
+    offset = delta-u[:,None]*d
+    i = np.argmin(np.sum(offset*offset,axis=1))
+    return float((d[i,0]*delta[i,1]-d[i,1]*delta[i,0])/math.sqrt(length2[i]))
+
+
+class TrackingLog:
+    """Hold an earlier issued reference; never feed diagnostics into control."""
+    def __init__(self):
+        self.reference = None
+
+    def observe(self, snap, timing):
+        pose = snap.get('pose')
+        request = timing.get('requested_at')
+        now = timing['mono']
+        if not pose or not snap.get('valid'):
+            self.reference = None
+            return
+        position = pose['position'][:2].tolist()
+        pursuit = snap.get('pursuit',{})
+        row = dict(odom_stamp=pose['stamp'],robot_xy=position,
+                   quaternion=pose['quaternion'].tolist(),
+                   left_gap_m=pursuit.get('left_gap_m'),right_gap_m=pursuit.get('right_gap_m'),
+                   controller=snap.get('handoff'),cross_track_m=None)
+        timing['tracking'] = row
+        if self.reference is not None:
+            gesture,started,points = self.reference
+            if gesture==request and 0 < now-started <= 1.:
+                row.update(reference_mono=started,cross_track_m=lateral_error(position,points))
+            else:
+                self.reference = None
+        if 'centering' in snap:
+            row.update(snap['centering'])
+            row['path_xy'] = [pt[:2] for pt in snap['path']]
+        if request is None or timing.get('permit')!='ready':
+            self.reference = None
+        elif self.reference is None or now-self.reference[1]>=.75:
+            # Match the measured first point used by Pure Pursuit. Keep
+            # only the near segment to exclude later hairpins.
+            points = [position]+row['path_xy'][1:11]
+            self.reference = (request,now,points)
+            row['new_reference_xy'] = points
+
+
 def main():
     import rospy
     from native.obstacle_plan import ObstaclePreview
@@ -206,6 +262,7 @@ def main():
                 goal=engine.goal.tolist() if engine.goal is not None else None))+'\n')
     start=0.
     previous_send=previous_deadline=None
+    tracking=TrackingLog()
     previous_failure=None
     display_source = samples = None
     reported_rolls=0
@@ -342,6 +399,7 @@ def main():
                 timing['route_metrics'] = snap['route_metrics']
             if 'pursuit' in snap:
                 timing['pursuit'] = snap['pursuit']
+            tracking.observe(snap,timing)
             failure=sweep_failure(snap)
             failure_key=None
             if failure is not None:

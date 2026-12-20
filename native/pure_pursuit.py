@@ -18,7 +18,24 @@ def pursuit_geometry(forward, left, vmax, wmax, horizon):
     return angle, curvature, speed
 
 
-def _rank_arcs(settings, path, position, yaw, hazards):
+def _balance_cost(left, right):
+    # One missing side is not proof of an open corridor.
+    paired = np.isfinite(left) & np.isfinite(right)
+    delta = np.where(paired,left,0.) - np.where(paired,right,0.)
+    return .6*np.minimum(.20,abs(delta)*.5)
+
+
+def _side_gaps(forward, left, half_length, half_width, padding):
+    # Signed lateral gaps to projected hazard squares beside the body.
+    # These are ranking/diagnostic values, never a collision certificate.
+    beside = (abs(forward)<=half_length+padding) & (abs(left)<=1.)
+    def gap(mask):
+        return np.min(np.where(beside & mask,abs(left),np.inf),axis=-1,
+                      initial=np.inf)-half_width-padding
+    return gap(left>=0.),gap(left<=0.)
+
+
+def _rank_arcs(settings, path, position, yaw, hazards, voxel_size=None):
     # Parameterize the route from the measured centre, not the centre of its
     # containing cell. Do not follow a later branch of a hairpin by proximity.
     c, s = math.cos(yaw), math.sin(yaw)
@@ -33,6 +50,14 @@ def _rank_arcs(settings, path, position, yaw, hazards):
     angle, k, speed = pursuit_geometry(x, y, vmax, wmax, horizon)
     info = dict(lookahead_m=ahead, target_xy=(position + [c*x-s*y, s*x+c*y]).tolist(),
                 curvature=k, bearing_rad=angle)
+    resolution = settings['grid_resolution_m']
+    half_cell = .5*(resolution+(settings['voxel_size_m'] if voxel_size is None else voxel_size))
+    half_length = settings['robot_length_m']*.5
+    half_width = settings['robot_width_m']*.5
+    hx,hy = (np.asarray(hazards).reshape(-1,2)-position).T
+    forward,left = c*hx+s*hy, c*hy-s*hx
+    l0,r0 = _side_gaps(forward,left,half_length,half_width,half_cell*(abs(c)+abs(s)))
+    info['left_gap_m'],info['right_gap_m'] = [float(g) if np.isfinite(g) else None for g in (l0,r0)]
     if speed == 0.:
         return info, []
 
@@ -58,21 +83,31 @@ def _rank_arcs(settings, path, position, yaw, hazards):
                         ey-np.interp(travel,lengths,body[:,1]))
     cost = tracking + .08*np.abs(theta-k*travel) - progress
     if len(hazards):
-        hx, hy = (hazards-position).T
         # Only nearby evidence can affect the capped clearance preference.
         near = np.hypot(hx,hy) <= vmax*horizon+.65
         if near.any():
             dx = (c*ex-s*ey)[:,None]-hx[near]
             dy = (s*ex+c*ey)[:,None]-hy[near]
             cost += .35*np.maximum(0., .65-np.sqrt(np.min(dx*dx+dy*dy,axis=1)))
+        # Compare identical longitudinal neighbourhoods at predicted
+        # endpoints; account for the turning rectangle's lateral extent.
+        near_sides = (abs(forward)<=half_length+vmax*horizon+half_cell*math.sqrt(2.)) & (abs(left)<=1.2)
+        if near_sides.any():
+            extent = half_width*abs(np.cos(theta))+half_length*abs(np.sin(theta))
+            lg,rg = _side_gaps(forward[near_sides]-ex[:,None],left[near_sides]-ey[:,None],
+                               half_length,extent,half_cell*(abs(c)+abs(s)))
+            paired = np.isfinite(lg) & np.isfinite(rg)
+            cost += _balance_cost(lg,rg) + .25*np.where(paired,np.maximum(0.,.10-np.minimum(lg,rg)),0.)
+            info['arc_gaps_m'] = {p[0]:[round(float(l),4),round(float(r),4)]
+                                  for p,l,r in zip(proposed,lg,rg) if np.isfinite(l) and np.isfinite(r)}
     order = np.argsort(cost, kind='stable')
     return info, [proposed[i] for i in order if progress[i] > 0.]
 
 
-def select_arc(settings, path, position, yaw, hazards, evaluate):
+def select_arc(settings, path, position, yaw, hazards, evaluate, *, voxel_size=None):
     """Sweep in cost order, return the best fully checked result or a failure."""
     started = time.monotonic()
-    info, options = _rank_arcs(settings, path, position, yaw, hazards)
+    info, options = _rank_arcs(settings, path, position, yaw, hazards, voxel_size)
     angle = info['bearing_rad']
     if abs(angle) > math.radians(10):
         wmax = settings['candidate_max_yaw_rps']
