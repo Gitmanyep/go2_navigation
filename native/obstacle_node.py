@@ -85,6 +85,17 @@ def direction_receipt(received, now, age, timeout):
     return min(received, now - max(0., age))
 
 
+def take_cloud(latest, batch, drops, events):
+    """Caller holds wake. Move a newer cloud and its metadata together."""
+    if events or 'cloud' not in latest:
+        return
+    if 'cloud' in batch:
+        drops['cloud']=drops.get('cloud',0)+1
+    batch['cloud']=latest.pop('cloud')
+    if 'metadata' in latest:
+        batch['metadata']=latest.pop('metadata')
+
+
 def check_delay(start, now, latest, events):
     """Wake early on a new map or command, never run a backlog of old ticks."""
     urgent=events or 'cloud' in latest or 'direction' in latest
@@ -381,11 +392,11 @@ def main():
                 map_ms=round(1000*(time.monotonic()-fit_start),2)
             # A newer frame may have arrived while committing history.
             # Take the latest available observation, without queuing old fits.
-            if pending is None and map_ms is not None:
+            if pending is None and fitter:
+                batch.pop('metadata',None)  # already consumed
                 with wake:
-                    if 'cloud' in latest and 'metadata' not in latest and not events:
-                        if 'cloud' in batch:drops['cloud']=drops.get('cloud',0)+1
-                        batch['cloud']=latest.pop('cloud')
+                    take_cloud(latest,batch,drops,events)
+                if 'metadata' in batch:input_one(batch['metadata'])
             if 'cloud' in batch:
                 input_one(batch['cloud'])
                 if pending is None:
@@ -412,6 +423,14 @@ def main():
                 if item[2]>engine.reset_mono:
                     input_one(item)
                     last_scan_receive=item[2]
+            # A scan-only tick can cross the next voxel arrival. Start its
+            # fit before the search instead of leaving the worker idle.
+            if fitter and pending is None and 'cloud' not in batch and not commands:
+                late={}
+                with wake:
+                    take_cloud(latest,late,drops,events)
+                if 'metadata' in late:input_one(late['metadata'])
+                if 'cloud' in late:input_one(late['cloud'])
             if 'direction' in batch:input_one(batch['direction'])
             for e in commands:
                 if e[0]!='floor':input_one(e)
@@ -483,6 +502,11 @@ def main():
                               'deskewed_only_cells','voxel_veto_cells'):
                     timing[field]=snap.get(field)
             timing.update(stages)
+            if map_ms is not None:
+                timing.update(cloud_drops=dropped.get('cloud',0),
+                              centre_recovered=engine.ground_fit.get('centre_recovered',0),
+                              single_scan_cells=len(engine.single_scan),
+                              single_scan_reviewing=len(engine.single_scan.intersection(engine.review_progress)))
             if reported_rolls!=snap['roll_count']:
                 timing.update(roll_centre_xy=engine.area_centre.tolist(),
                               roll_source_stamp=snap['last_roll_stamp'])

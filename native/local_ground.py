@@ -27,6 +27,21 @@ def _fit(x, y, z, keep, weights=None, geometry=None):
     count = keep.sum(axis=1)
     n = np.maximum(count if weights is None else weights.sum(axis=1), 1e-12)
 
+    # The 5x5 pass dominates fitting. Reuse the same mask and finite
+    # heights for all moments instead of allocating nine masked matrices.
+    if weights is None and geometry is None and x.shape==(25,):
+        mask = keep.astype(float)
+        heights = np.where(keep,z,0.)
+        def moment(values,offset):
+            return np.einsum('ij,j->i',values,offset)/n
+        mx,my = moment(mask,x),moment(mask,y)
+        mz = heights.sum(axis=1)/n
+        xx,yy = moment(mask,x*x)-mx*mx,moment(mask,y*y)-my*my
+        xy = moment(mask,x*y)-mx*my
+        xz,yz = moment(heights,x)-mx*mz,moment(heights,y)-my*mz
+        a,b,usable = _gradient(count,xx,yy,xy,xz,yz)
+        return a,b,mz-a*mx-b*my,usable
+
     def mean(values):
         if weights is not None:
             # The IRLS caller replaces missing samples with finite zeros.
@@ -69,6 +84,16 @@ def _lower_median(low, x, y, z, thickness):
     if not len(keys):
         return low.copy()
     values = z[keep]
+    # Quantized columns normally have at most two distinct bottom heights.
+    # Prove this exactly before replacing the sort with two counts.
+    upper = values != low.ravel()[keys]
+    uk = keys[upper]
+    high = low.copy()
+    high.ravel()[uk] = values[upper]
+    if np.all(high.ravel()[uk] == values[upper]):
+        balance = 2*np.bincount(uk,minlength=low.size)-np.bincount(keys,minlength=low.size)
+        balance = balance.reshape(low.shape)
+        return np.where(balance<0,low,np.where(balance>0,high,.5*(low+high)))
     order = np.lexsort((values, keys))
     keys, values = keys[order], values[order]
     starts = np.r_[0, np.flatnonzero(np.diff(keys))+1]
@@ -83,7 +108,7 @@ def _huber_weights(residual, delta):
     return delta / np.maximum(delta, np.abs(residual))
 
 
-def _wide_fit(base, rows, cols, res, gradient, delta, audit=None):
+def _wide_fit(base, rows, cols, res, gradient, delta, audit=None, voxel_size=0.):
     """9x9 Huber IRLS, excluding the query. Require independent local support."""
     v, u = np.mgrid[-4:5, -4:5].reshape(2,-1)
     padded = np.pad(base, 4, constant_values=np.nan)
@@ -112,12 +137,23 @@ def _wide_fit(base, rows, cols, res, gradient, delta, audit=None):
     enough_fraction = 3*count >= 2*eligible
     slope_ok = slope <= gradient*res
     centre_ok = centre_error <= residual_limit
+    # Cross-check marginal wide estimates against two independent local
+    # interpolations. Neither pair may bridge a missing return or a step.
+    pairs = z[:,[39,41,31,49]].reshape(-1,2,2)
+    local = pairs.mean(axis=2)
+    allowance = .25*min(delta,voxel_size)
+    recovered = (~centre_ok & (centre_error <= residual_limit+allowance)
+                 & (count>=72) & (core.sum(axis=1)==24)
+                 & (np.abs(local)<=residual_limit).all(axis=1)
+                 & (np.abs(local-c[:,None])<=2*allowance).all(axis=1)
+                 & (np.abs(pairs)<=residual_limit+allowance).all(axis=(1,2)))
+    centre_ok |= recovered
     valid = ok & spread & enough_inliers & enough_fraction & slope_ok & centre_ok
     if audit is not None:
         # Reuse the actual comparisons, including the exact integer ratio.
         # Keep one short vector per metric, never the 9x9 sample arrays.
         core_count = geometry[-1][0]
-        audit.update(rows=rows, cols=cols, geometry=geometry, eligible=eligible,
+        audit.update(recovered=recovered, rows=rows, cols=cols, geometry=geometry, eligible=eligible,
                      inliers=count, slope=slope, res=res, gradient=gradient,
                      centre_error=centre_error, residual_limit=residual_limit,
                      failures=dict(
@@ -180,7 +216,7 @@ def _surface(base, xy, centre, settings, voxel_size, info, focus=None, trace=Non
         priority = np.argsort(np.linalg.norm(xy[rows,cols]-centre,axis=1), kind='stable')[:limit]
         rows, cols = rows[priority], cols[priority]
     audit = {} if trace is not None else None
-    h, dx, dy, ok = _wide_fit(base,rows,cols,res,gradient,delta,audit)
+    h, dx, dy, ok = _wide_fit(base,rows,cols,res,gradient,delta,audit,voxel_size)
     known = local[rows,cols]
     gap = np.abs(h-height[rows,cols])
     consistent = ~known | (gap <= noise)
@@ -189,6 +225,9 @@ def _surface(base, xy, centre, settings, voxel_size, info, focus=None, trace=Non
         audit.update(gap=gap, gap_limit=noise)
         audit['failures']['scale_conflict'] = ~consistent
         trace['wide_audit'] = audit
+        recovered = ok & audit['recovered']
+        info['centre_recovered'] = int(recovered.sum())
+        trace['recovered_indices'] = rows[recovered], cols[recovered]
         info['refine_rejections'] = {key: int(np.count_nonzero(mask))
                                      for key,mask in audit['failures'].items()}
     # Unchecked or conflicting candidate cells remain unknown.
@@ -431,7 +470,28 @@ def estimate(points, centre, anchor, settings, voxel_size, *, focus=None, trace=
         strict = min(.05, noise, band)
         reliable = (supported & inside & (np.abs(residual) <= strict)
                     & (points[:,2]-low[y,x] <= strict))
-        trace['coverage'] = _ground_coverage(points,x,y,base.shape,res,reliable)
+        coverage = _ground_coverage(points,x,y,base.shape,res,reliable)
+        # A borderline estimate may guide navigation, never clear history.
+        if 'recovered_indices' in trace:
+            coverage[trace['recovered_indices']] |= 16
+        trace['coverage'] = coverage
+        if settings.get('topics',{}).get('deskewed'):
+            # Single-scan review only. Require four strict quadrants plus
+            # exactly one adjacent voxel layer straddling the same plane.
+            extra = ~reliable
+            ex,ey = x[extra],y[extra]
+            upper = points[extra,2]
+            bottom = low[ey,ex]
+            plane = reference[extra]
+            adjacent = (supported[extra] & inside[extra]
+                        & (np.abs(upper-bottom-voxel_size)<=1e-6)
+                        & (bottom<=plane) & (plane<=upper)
+                        & (upper-plane<=strict+.5*voxel_size))
+            paired = coverage==31
+            paired[ey[~adjacent],ex[~adjacent]] = False
+            if 'recovered_indices' in trace:
+                paired[trace['recovered_indices']] = False
+            trace['paired_layer'] = paired
     residual[supported] = np.maximum(residual[supported],
                                      points[supported,2]-low[y[supported],x[supported]])
     info.update(state='connected', min_z_m=float(height[connected].min()),

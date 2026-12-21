@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 import numpy as np
 
-from native.obstacle_node import StartReview, encode_plan, refresh_delay, direction_receipt, check_delay, remaining_ms, sweep_failure
+from native.obstacle_node import take_cloud, StartReview, encode_plan, refresh_delay, direction_receipt, check_delay, remaining_ms, sweep_failure
 from native.footprint_sweep import refinement_tiers
 from native.obstacle_plan import (ObstaclePreview, StreamLease, _review_complete,
                                   Reference, RoutePlanner, _support_problem,
@@ -18,6 +18,29 @@ class ObservationPolicyTests(unittest.TestCase):
     """Scalar conditions and recorded offsets only. No maps or cloud generation."""
     def setUp(self):
         self.cfg=json.loads((Path(__file__).resolve().parents[1]/'config/native_obstacle_plan.json').read_text())
+
+    def test_paired_layer_requires_single_hit_and_full_strict_cross(self):
+        sides=(1,2,4,8)
+        self.assertEqual(_support_problem(31,sides,paired=True),'column_conflict')
+        self.assertEqual(_support_problem(31,sides,single_scan=True),'column_conflict')
+        both=dict(single_scan=True,paired=True)
+        self.assertIsNone(_support_problem(31,sides,**both))
+        self.assertEqual(_support_problem(30,sides,**both),'column_conflict')
+        self.assertEqual(_support_problem(31,(1,2,4,16),**both),'neighbour_conflict')
+        self.assertEqual(_support_problem(31,(1,2,4,0),**both),'neighbour_missing')
+
+    def test_latest_cloud_keeps_receipt_and_metadata(self):
+        batch={'cloud': ('cloud',None,1.)}
+        latest={'cloud': ('cloud',None,1.131),'metadata': ('metadata',None,1.13),'direction':9}
+        drops={}
+        take_cloud(latest,batch,drops,True)
+        self.assertEqual(batch['cloud'][2],1.)
+        self.assertIn('metadata',latest)
+        take_cloud(latest,batch,drops,False)
+        self.assertEqual(batch['cloud'][2],1.131)
+        self.assertEqual(batch['metadata'][2],1.13)
+        self.assertEqual(latest,{'direction':9})
+        self.assertEqual(drops,{'cloud':1})
 
     def test_recorded_first_blocks_get_near_field_priority(self):
         # 232348. Recover measured yaw from the logged sample yaw and twist.

@@ -110,6 +110,10 @@ class Deskewed:
         self.unknown.update(dict.fromkeys(keys(near & ~np.isfinite(dz)),stamp))
         hazards = keys(hit)
         for c in hazards:
+            if c in engine.hazard_stamps:
+                engine.single_scan.discard(c)
+            else:
+                engine.single_scan.add(c)
             self.hits[c] = stamp
             self.support.pop(c,None)
             engine.review_progress.pop(c,None)
@@ -121,6 +125,8 @@ class Deskewed:
         conflict = keys(near & ~clean)
         for c in conflict:
             self.support.pop(c,None)
+            if c in engine.single_scan:
+                engine.review_progress.pop(c,None)
         for c in (keys(clean)-conflict) & engine.hazard_stamps.keys():
             if stamp<=engine.hazard_stamps[c]:
                 continue
