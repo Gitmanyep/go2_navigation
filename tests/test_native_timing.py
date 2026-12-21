@@ -7,7 +7,8 @@ from unittest.mock import patch
 
 import numpy as np
 
-from native.obstacle_node import take_cloud, StartReview, encode_plan, refresh_delay, direction_receipt, check_delay, remaining_ms, sweep_failure
+from native.deskewed import repeated_hit
+from native.obstacle_node import tracking_delay, take_cloud, StartReview, encode_plan, refresh_delay, direction_receipt, check_delay, remaining_ms, sweep_failure
 from native.footprint_sweep import refinement_tiers
 from native.obstacle_plan import (ObstaclePreview, StreamLease, _review_complete,
                                   Reference, RoutePlanner, _support_problem,
@@ -19,15 +20,20 @@ class ObservationPolicyTests(unittest.TestCase):
     def setUp(self):
         self.cfg=json.loads((Path(__file__).resolve().parents[1]/'config/native_obstacle_plan.json').read_text())
 
-    def test_paired_layer_requires_single_hit_and_full_strict_cross(self):
-        sides=(1,2,4,8)
-        self.assertEqual(_support_problem(31,sides,paired=True),'column_conflict')
-        self.assertEqual(_support_problem(31,sides,single_scan=True),'column_conflict')
-        both=dict(single_scan=True,paired=True)
-        self.assertIsNone(_support_problem(31,sides,**both))
-        self.assertEqual(_support_problem(30,sides,**both),'column_conflict')
-        self.assertEqual(_support_problem(31,(1,2,4,16),**both),'neighbour_conflict')
-        self.assertEqual(_support_problem(31,(1,2,4,0),**both),'neighbour_missing')
+    def test_isolated_returns_need_three_distinct_frames(self):
+        cell=(28,25)
+        # Open field, segments 024 frames 7 and 15 are not persistent.
+        t=1797845283.9461942
+        self.assertFalse(repeated_hit(cell,1797845284.4852335,[(t,{cell})]))
+        self.assertFalse(repeated_hit(cell,t,[(t-.2,{cell}),(t,{cell})]))
+        self.assertTrue(repeated_hit(cell,t,[(t-.2,{cell}),(t-.1,{cell})]))
+        self.assertFalse(repeated_hit(cell,t,[(t-.4,{cell}),(t-.1,{cell})]))
+
+    def test_tracking_wakes_for_new_scan_or_short_lease(self):
+        self.assertEqual(tracking_delay(2444.84,2444.85,.04,2444.88919,.021,True),0.)
+        self.assertLess(tracking_delay(2444.84,2444.85,.04,2444.88919,.021,False),.02)
+        self.assertAlmostEqual(tracking_delay(1.,1.01,.09,1.25,.030,False),.04)
+        self.assertEqual(tracking_delay(1.,1.01,0.,1.25,.030,False),0.)
 
     def test_latest_cloud_keeps_receipt_and_metadata(self):
         batch={'cloud': ('cloud',None,1.)}
@@ -82,7 +88,7 @@ class ObservationPolicyTests(unittest.TestCase):
         cell=(-39,-10)
         engine.reviewable.add(cell)
         engine.hazard_stamps[cell]=2233.
-        engine.review_progress[cell]=(1,2233.,2233.,None)
+        engine.review_progress[cell]=(1,2233.,2233.)
         self.assertFalse(engine.restart_review(cell,2233.1))
         with patch.object(StreamLease,'valid',return_value=True):
             engine.zone_press=2233.
@@ -123,10 +129,9 @@ class ObservationPolicyTests(unittest.TestCase):
         self.assertFalse(_review_continues(a,b,.1))
         self.assertFalse(_review_continues(a,(b[0]+.5,*b[1:]),1.))
 
-    def test_history_cannot_clear_by_timeout_or_stationary_repeats(self):
-        self.assertTrue(_review_complete(5,.5,.5,.10))
-        for args in ((1,30,30,2),(4,.6,.6,.25),(5,.49,.6,.2),
-                     (5,.6,.49,.2),(50,7,7,.01)):
+    def test_history_requires_measurements_and_both_clocks_without_motion(self):
+        self.assertTrue(_review_complete(5,.5,.5))
+        for args in ((1,30,30),(4,.6,.6),(5,.49,.6),(5,.6,.49)):
             self.assertFalse(_review_complete(*args))
 
     def test_review_and_priority_switches(self):
@@ -374,6 +379,7 @@ class RegisteredScanTests(unittest.TestCase):
         self.assertEqual(check(1.)['reason'],'deskewed_timeout')
         snap['deskewed_stamp']=10.
         self.assertEqual(check(1.)['deadline'],1.25)
+        self.assertEqual(check(1.)['limit'],'deskewed')
         self.assertEqual(check(1.26)['reason'],'deskewed_timeout')
         engine.scan.reject('invalid_deskewed_cloud')
         self.assertEqual(check(1.)['reason'],'deskewed_timeout')

@@ -394,8 +394,8 @@ def settings_check(s):
     return s
 
 
-def _review_complete(count, elapsed, receipt_elapsed, displacement):
-    return count >= 5 and min(elapsed, receipt_elapsed) >= .5 and displacement >= .10
+def _review_complete(count, elapsed, receipt_elapsed):
+    return count >= 5 and min(elapsed, receipt_elapsed) >= .5
 
 
 def _review_continues(previous, sample, timeout):
@@ -410,9 +410,7 @@ def _clean_support(centre, neighbours):
     return _support_problem(centre,neighbours) is None
 
 
-def _support_problem(centre, neighbours, *, single_scan=False, paired=False):
-    if centre==31 and single_scan and paired:
-        centre = 15
+def _support_problem(centre, neighbours):
     if centre >= 16:
         return 'column_conflict'
     if centre != 15:
@@ -447,12 +445,11 @@ def _column_returns(points, cells, resolution):
     return found
 
 
-def _cross_problem(coverage, x, y, *, single_scan=False, paired=None):
+def _cross_problem(coverage, x, y):
     if not (0 < x < coverage.shape[1]-1 and 0 < y < coverage.shape[0]-1):
         return 'coverage_edge'
     return _support_problem(coverage[y,x], (coverage[y-1,x], coverage[y+1,x],
-                                          coverage[y,x-1], coverage[y,x+1]),
-                            single_scan=single_scan, paired=paired is not None and paired[y,x])
+                                          coverage[y,x-1], coverage[y,x+1]))
 
 
 
@@ -473,10 +470,11 @@ class _CloudUpdate:
     voxel_size: float
     verified: bool
     measured_size: object
+    previous_planes: object = None
 
     def fit(self, a):
         self.fit_started = time.monotonic()
-        self.fit_trace = {}
+        self.fit_trace = {'previous_planes': self.previous_planes}
         self.next_anchor = None
         # Use the current resolution for Z classification. Retain the
         # larger historical size only for conservative XY inflation.
@@ -716,6 +714,8 @@ class ObstaclePreview:
         self._reset_evidence()
 
     def _reset_evidence(self, mono=None, *, keep_hazards=False):
+        if keep_hazards:
+            self._retire_voxels(set())
         self.generation += 1
         self.roll_since = None
         self.fit_trace = {}
@@ -738,7 +738,6 @@ class ObstaclePreview:
         # physical measurements. Only an actual hazard updates its entry.
         if not keep_hazards:
             self.hazard_stamps = {}
-            self.single_scan = set()
             self.reviewable = set()
             self.mixed_columns = {}
             self.voxel_size = self.s['voxel_size_m']
@@ -752,6 +751,18 @@ class ObstaclePreview:
         self.review_block = {}
         self.review_interruption = 'missing_review_evidence'
         self.review_sample = self.previous_review = None
+
+    def _retire_voxels(self, current):
+        # The live factory snapshot owns current vetoes, not a second
+        # persistent layer. Preserve confirmed evidence on loss of coverage.
+        for c in (self.voxel_obstacles | self.low_returns) - current:
+            scan_stamp = self.scan.hits.get(c,0.) if self.scan else 0.
+            self.hazard_stamps[c] = max(self.source_stamp,scan_stamp)
+        for c in current & self.hazard_stamps.keys():
+            del self.hazard_stamps[c]
+            self.review_progress.pop(c,None)
+            if self.scan:
+                self.scan.support.pop(c,None)
 
     def _prepare_review(self, points, stamp, mono, hazards, size):
         coverage = self.fit_trace.get('coverage')
@@ -782,16 +793,17 @@ class ObstaclePreview:
             return
         if self.review_sample is not None:
             self._break_review()  # an intervening cloud was never validated
-        if self.reviewable:
+        if self.reviewable and self.hazard_stamps:
             self.review_sample = (stamp, mono, self.current_voxel_size,
                                   zlib.crc32(np.ascontiguousarray(points)))
         else:
             self._break_review()
 
-    def _review_history(self, pos):
+    def _review_history(self):
         # Called only after snapshot() verifies the pose and cloud leases.
         # Several planner checks can share a single source observation.
         if self.review_sample is None:
+            self._finish_zone_reviews()
             return
         stamp, mono, _, _ = self.review_sample
         previous = self.previous_review
@@ -811,8 +823,7 @@ class ObstaclePreview:
         supported = set()
         for cell in candidates:
             x,y = cell[0]-ox,cell[1]-oy
-            problem = _cross_problem(coverage,x,y,single_scan=cell in self.single_scan,
-                                     paired=self.fit_trace.get('paired_layer'))
+            problem = _cross_problem(coverage,x,y)
             if problem:
                 self.review_block[cell] = problem
             elif self.recheck and self.recheck[0]==cell and mono <= self.recheck[1]:
@@ -831,26 +842,52 @@ class ObstaclePreview:
                     self.mixed_columns[cell],observed.get(cell,set()),self.current_voxel_size):
                 self.review_block[cell] = 'previous_xyz_not_reclassified'
                 continue
-            count, start, received, origin = self.review_progress.get(cell, (0,stamp,mono,pos))
-            if self.scan and not self.scan.confirms(cell,self.hazard_stamps[cell]):
-                # Accumulate independent voxel evidence in parallel. A
-                # conflicting scan resets progress in Deskewed._classify.
-                if cell in self.single_scan:
-                    progress[cell] = count+1, start, received, origin
+            count, start, received = self.review_progress.get(cell, (0,stamp,mono))
+            progress[cell] = count+1, start, received
+            if self.scan and (cell in self.scan.unknown or not self.scan.confirms(cell,self.hazard_stamps[cell])):
                 self.review_block[cell] = 'waiting_for_deskewed_ground'
                 continue
-            if _review_complete(count+1,stamp-start,mono-received,math.dist(origin,pos)):
+            if _review_complete(count+1,stamp-start,mono-received):
                 cleared.append(cell)
-            else:
-                progress[cell] = count+1, start, received, origin
+        self.review_progress = progress
+        self._clear_reviewed(cleared)
+
+    def _finish_zone_reviews(self):
+        # During A+B a new scan may complete an already validated voxel
+        # sequence immediately. Never count an extra voxel or waive a veto.
+        if (self.start_zone_centre is None or self.zone_press is None or not self.scan
+                or not self.review_progress or self.previous_review is None):
+            return
+        stamp, mono, _, _ = self.previous_review
+        if stamp != self.source_stamp or mono <= self.zone_press:
+            return
+        cx,cy = self.start_zone_centre
+        res = self.s['grid_resolution_m']
+        cleared = []
+        for cell,(count,start,received) in self.review_progress.items():
+            if (self.review_block.get(cell)!='waiting_for_deskewed_ground'
+                    or cell in self.obstacles or cell in self.low_returns
+                    or cell not in self.ground or cell in self.scan.unknown
+                    or not _review_complete(count,stamp-start,mono-received)):
+                continue
+            x,y = cell
+            if (start_zone_contains((x+.5)*res-cx,(y+.5)*res-cy,res,self.start_zone_radius)
+                    and self.scan.confirms(cell,self.hazard_stamps[cell])):
+                cleared.append(cell)
+        if cleared:
+            self._clear_reviewed(cleared)
+
+    def _clear_reviewed(self, cleared):
         for cell in cleared:
-            self.single_scan.discard(cell)
+            self.review_progress.pop(cell,None)
+            self.review_block.pop(cell,None)
             del self.hazard_stamps[cell]
             self.reviewable.remove(cell)
             self.mixed_columns.pop(cell,None)
         self.history_cleared += len(cleared)
-        self.review_progress = progress
-        self.ground_fit.update(history_reviewing=len(progress),history_cleared=len(cleared),
+        if cleared:
+            self._projection = None
+        self.ground_fit.update(history_reviewing=len(self.review_progress),history_cleared=len(cleared),
                                history_cleared_total=self.history_cleared)
         if cleared:
             self.ground_fit['cleared_indices'] = [[int(x),int(y)] for x,y in cleared]
@@ -869,10 +906,6 @@ class ObstaclePreview:
         if cell in self.review_block:
             return self.review_block[cell]
         if cell in self.review_progress:
-            count,start,received,_ = self.review_progress[cell]
-            stamp,mono,_,_ = self.previous_review
-            if count>=5 and min(stamp-start,mono-received)>=.5:
-                return 'waiting_for_viewpoint'
             return 'collecting_frames'
         return 'waiting_for_new_cloud'
 
@@ -1025,11 +1058,12 @@ class ObstaclePreview:
             return None
         return self.pose['position']
 
-    def _commit_roll(self, target, anchor, reach, stamp):
+    def _commit_roll(self, target, anchor, reach, stamp, hazards=None):
         if self.ground_fit['state'] != 'connected':
-            # Invalidate the plan rather than reuse the last successful fit.
-            # The pending roll may be retried on the next observation.
+            # Never retire old evidence on a failed map roll.
             raise ValueError('rolling_ground_'+self.ground_fit['state'])
+        if hazards is not None:
+            self._retire_voxels(hazards)
         centre = target[:2]
         # World cell keys do not shift. Include the peripheral collision band
         # and half a cell diagonal, so only fully departed cells are evicted.
@@ -1040,9 +1074,13 @@ class ObstaclePreview:
             cell: stamp for cell, stamp in self.hazard_stamps.items()
             if math.hypot((cell[0]+.5)*res-cx, (cell[1]+.5)*res-cy) <= limit}
         self.obstacles.intersection_update(self.hazard_stamps)
-        self.reviewable.intersection_update(self.hazard_stamps)
-        self.single_scan.intersection_update(self.hazard_stamps)
-        self.mixed_columns = {k:v for k,v in self.mixed_columns.items() if k in self.hazard_stamps}
+        retained = self.hazard_stamps.keys() | (hazards if hazards is not None else set())
+        self.reviewable.intersection_update(retained)
+        if self.scan:
+            for cell in list(self.scan.hits):
+                if math.hypot((cell[0]+.5)*res-cx,(cell[1]+.5)*res-cy)>limit:
+                    del self.scan.hits[cell]
+        self.mixed_columns = {k:v for k,v in self.mixed_columns.items() if k in retained}
         self.area_centre = centre.copy()
         self.floor_pose = target.copy()
         self.ground_anchor = anchor
@@ -1125,7 +1163,7 @@ class ObstaclePreview:
                     self.floor_samples.clear()
                     self.voxel_clock.invalidate()
                 current_size = float(voxel_size)
-                if not verified and not self.hazard_stamps:
+                if not verified and not (self.hazard_stamps or self.voxel_obstacles or self.low_returns):
                     retained_size = current_size
                     verified = True
                 else:
@@ -1144,7 +1182,7 @@ class ObstaclePreview:
             update = _CloudUpdate(
                 self.s, clock, mono, self.generation, self.area_centre if target is None else target[:2],
                 target, anchor, self.pose, self.pose_clock.valid(mono), self.floor_z,
-                current_size, retained_size, verified, voxel_size)
+                current_size, retained_size, verified, voxel_size, self.fit_trace.get("planes"))
             if executor is not None:
                 return executor.submit(update.fit, a)
             return self.commit_cloud(update.fit(a), mono)
@@ -1167,8 +1205,11 @@ class ObstaclePreview:
                 raise ValueError('native_input_timeout')
             stamp = update.clock.last
             self.ground_fit = update.ground_fit
+            hazards = update.obstacles | update.low_returns
             if update.target is not None:
-                self._commit_roll(update.target, update.anchor, update.reach, stamp)
+                self._commit_roll(update.target, update.anchor, update.reach, stamp, hazards)
+            else:
+                self._retire_voxels(hazards)
             if 'compute_ms' in self.ground_fit:
                 self.fit_samples.append(self.ground_fit['compute_ms'])
                 self.ground_fit['compute_p95_ms'] = float(np.quantile(self.fit_samples,.95))
@@ -1190,10 +1231,7 @@ class ObstaclePreview:
             self.ground = update.ground
             self.ground_index = update.ground_index
             self.low_returns = update.low_returns
-            hazards = update.obstacles | self.low_returns
             self.voxel_obstacles = update.obstacles
-            self.single_scan.difference_update(hazards)
-            self.hazard_stamps.update(dict.fromkeys(hazards, stamp))
             if self.s['history_ground_review'] and self.s.get('use_latest_voxel_snapshot'):
                 self._prepare_review(a,stamp,update.mono,hazards,update.measured_size)
             if self.s.get('use_latest_voxel_snapshot',False):
@@ -1286,7 +1324,7 @@ class ObstaclePreview:
                 self._break_review()
                 out['reason'] = error
                 return out
-        self._review_history(pos[:2])
+        self._review_history()
         out['history_cleared_total'] = self.history_cleared
         out['history_reviewing'] = len(self.review_progress)
         xy, inside, ground, obstacle, low, unresolved, missing = self._project_evidence(
@@ -1338,6 +1376,8 @@ class ObstaclePreview:
             if centre is not None:
                 cx, cy = centre
                 declared = start_zone_contains(xy[:,:,0]-cx, xy[:,:,1]-cy, res, self.start_zone_radius)
+                if self.start_zone_centre is not None:
+                    out['start_zone_history_cells'] = int((unresolved & declared).sum())
                 declared &= inside & ~obstacle & ~uncertain
         elif rectangular_start:
             declared = initial_body_overlap(self.s,dx,dy,yaw)
@@ -1430,7 +1470,7 @@ class ObstaclePreview:
                        centering=dict(changed=False,compute_ms=0.))
             if ref.selection=='reachable_local':
                 out['goal'] = (origin+(suffix[-1]+.5)*res).tolist()
-            if ref.stamp!=self.source_stamp or mono-ref.started>=.15:
+            if mono-ref.started>=.15:
                 planner.refresh = request
             result = planner.diagnostics
             if (result and ref.stamp==self.source_stamp and len(route)==len(ref.cells)
@@ -1486,7 +1526,6 @@ class ObstaclePreview:
                         if hit['kind']=='unresolved':
                             hit['history_reviewable'] = cell in self.reviewable
                             hit['history_frames'] = self.review_progress.get(cell,(0,))[0]
-                            hit['history_single_scan'] = cell in self.single_scan
                             hit['history_mixed'] = cell in self.mixed_columns
                             hit['history_reason'] = self.history_reason(cell)
                     out.update(sweep=sweep, sweep_visual=visual)

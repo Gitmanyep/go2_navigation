@@ -2,7 +2,7 @@
 import math
 
 import numpy as np
-from scipy.ndimage import convolve, distance_transform_edt
+from scipy.ndimage import convolve, distance_transform_edt, maximum_filter
 from scipy.sparse import csr_matrix
 from scipy.sparse.csgraph import connected_components
 from native.footprint_sweep import refinement_tiers
@@ -55,14 +55,28 @@ def _fit(x, y, z, keep, weights=None, geometry=None):
     return a, b, mz-a*mx-b*my, usable
 
 
-def _planes(base, res, gradient, noise):
+def _planes(base, res, gradient, noise, trace=None, info=None):
     """Predict the lowest return from neighbours, never from the query itself."""
     padded = np.pad(base, 2, constant_values=np.nan)
     v, u = np.mgrid[-2:3, -2:3].reshape(2,-1)
     reach = np.hypot(u,v)*res*gradient + noise
     height = np.full_like(base, np.nan)
     gx, gy = np.zeros_like(base), np.zeros_like(base)
-    rows, cols = np.nonzero(np.isfinite(base))
+    # Cache only the deterministic 5x5 calculation. A changed or missing
+    # sample invalidates every dependent plane, including across a roll.
+    compute = np.isfinite(base)
+    if trace is not None and 'origin' in trace:
+        key = (tuple(trace['origin']),base.shape,res,gradient,noise)
+        previous = trace.pop('previous_planes',None)
+        if previous is not None and previous[0]==key:
+            _,old,h,x,y = previous
+            changed = (old!=base) & (np.isfinite(old) | compute)
+            reuse = compute & ~maximum_filter(changed,size=5,mode='constant')
+            height[reuse],gx[reuse],gy[reuse] = h[reuse],x[reuse],y[reuse]
+            compute &= ~reuse
+            if info is not None:
+                info['planes_reused'] = int(reuse.sum())
+    rows, cols = np.nonzero(compute)
     for offset in range(0, len(rows), 4096):
         sl = slice(offset, offset+4096)
         ij = rows[sl], cols[sl]
@@ -74,6 +88,10 @@ def _planes(base, res, gradient, noise):
         valid = ok & enough & (np.hypot(a,b) <= gradient*res) & (np.abs(c) <= noise)
         height[ij] = np.where(valid, base[ij]+c, np.nan)
         gx[ij], gy[ij] = a/res, b/res
+    if trace is not None and 'origin' in trace:
+        # The wide pass modifies its working arrays. Never share them
+        # with the next worker or cache any classification/lease.
+        trace['planes'] = (key,base,height.copy(),gx.copy(),gy.copy())
     return height, gx, gy
 
 
@@ -170,7 +188,7 @@ def _surface(base, xy, centre, settings, voxel_size, info, focus=None, trace=Non
     """Bounded second pass, prioritizing nearby uncertain cells."""
     res = settings['grid_resolution_m']
     gradient, noise, jump = _limits(settings, voxel_size)
-    height, gx, gy = _planes(base, res, gradient, noise)
+    height, gx, gy = _planes(base, res, gradient, noise, trace, info)
     if not settings.get('ground_multiscale', False):
         return height, gx, gy, None
     delta = min(settings['ground_huber_delta_m'], settings['ground_tolerance_m'])
@@ -475,23 +493,6 @@ def estimate(points, centre, anchor, settings, voxel_size, *, focus=None, trace=
         if 'recovered_indices' in trace:
             coverage[trace['recovered_indices']] |= 16
         trace['coverage'] = coverage
-        if settings.get('topics',{}).get('deskewed'):
-            # Single-scan review only. Require four strict quadrants plus
-            # exactly one adjacent voxel layer straddling the same plane.
-            extra = ~reliable
-            ex,ey = x[extra],y[extra]
-            upper = points[extra,2]
-            bottom = low[ey,ex]
-            plane = reference[extra]
-            adjacent = (supported[extra] & inside[extra]
-                        & (np.abs(upper-bottom-voxel_size)<=1e-6)
-                        & (bottom<=plane) & (plane<=upper)
-                        & (upper-plane<=strict+.5*voxel_size))
-            paired = coverage==31
-            paired[ey[~adjacent],ex[~adjacent]] = False
-            if 'recovered_indices' in trace:
-                paired[trace['recovered_indices']] = False
-            trace['paired_layer'] = paired
     residual[supported] = np.maximum(residual[supported],
                                      points[supported,2]-low[y[supported],x[supported]])
     info.update(state='connected', min_z_m=float(height[connected].min()),

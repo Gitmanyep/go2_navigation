@@ -69,7 +69,7 @@ class StartReview:
             return None
         if not snap['valid']:
             return dict(cell_xy=xy,reason='invalid_observation')
-        if cell not in engine.hazard_stamps:
+        if cell not in engine.hazard_stamps and cell not in engine.obstacles and cell not in engine.low_returns:
             self.watch = None
             return dict(cell_xy=xy,reason='review_ended')
         restarted = bool(manual and request==xy and engine.restart_review(cell,now))
@@ -108,6 +108,18 @@ def scan_delay(start, now, delay, previous_deadline, check_cost, acquiring):
                      previous_deadline-now <= MIN_CHECK_PERIOD+check_cost):
         return 0.
     return min(delay,max(0.,start+.025-now))
+
+
+def tracking_delay(start, now, delay, deadline, cost, has_scan):
+    """The motion loop is independent of the map and visual periods."""
+    if has_scan:
+        return 0.
+    due = start + MIN_CHECK_PERIOD
+    if deadline is not None and deadline > now:
+        # Reserve a measured check plus dispatch time. Do not spin when
+        # rechecking the same input cannot move the limiting deadline.
+        due = min(due, max(start+.025, deadline-cost-.010))
+    return min(delay,max(0.,due-now))
 
 
 def refresh_delay(now, deadline, previous, cost, urgent):
@@ -267,6 +279,26 @@ def main():
         with wake:
             wake.notify()
 
+    def commit_pending():
+        nonlocal pending, map_ms, stages, last_input_error
+        try:
+            update=pending.result()
+            commit_start=time.monotonic()
+            accepted=engine.commit_cloud(update,commit_start)
+            if not accepted:
+                last_input_error=last_input_error or engine.last_error or 'native_input_timeout'
+            stages=dict(cloud_queue_ms=remaining_ms(fit_start,update.mono),
+                        cloud_prepare_ms=remaining_ms(update.fit_started,fit_start),
+                        cloud_worker_ms=remaining_ms(update.fit_finished,update.fit_started),
+                        cloud_wait_ms=remaining_ms(commit_start,update.fit_finished),
+                        cloud_commit_ms=remaining_ms(time.monotonic(),commit_start),
+                        source_lag_ms=remaining_ms(update.mono+update.clock.timeout,update.clock.deadline))
+        except (ValueError,KeyError,TypeError) as exc:
+            engine._reject_cloud(exc)
+            last_input_error='cloud:'+str(exc)
+        pending=None
+        map_ms=round(1000*(time.monotonic()-fit_start),2)
+
     def input_one(item):
         nonlocal last_input_error,metadata,pending,fit_start,review_request
         kind,m,mono=item
@@ -333,6 +365,7 @@ def main():
     start=0.
     previous_send=previous_deadline=None
     skipped_ready=0
+    skipped_ms=0.
     last_scan_receive=None
     last_used_stamp=None
     tracking=TrackingLog()
@@ -350,7 +383,9 @@ def main():
                     if pending is not None and pending.done():break
                     if fitter and pending is None and 'cloud' in latest:break
                     delay=check_delay(start,now,latest,events or scans)
-                    if scans:
+                    if owner=='PLANNER':
+                        delay=tracking_delay(start,now,delay,previous_deadline,check_cost,bool(scans))
+                    elif scans:
                         delay=scan_delay(start,now,delay,previous_deadline,check_cost,
                                          requested_at is not None and owner=='MANUAL')
                     if pending is not None and delay<=0:
@@ -373,23 +408,7 @@ def main():
             map_ms=None
             stages={}
             if pending is not None and pending.done():
-                try:
-                    update=pending.result()
-                    commit_start=time.monotonic()
-                    accepted=engine.commit_cloud(update,commit_start)
-                    if not accepted:
-                        last_input_error=last_input_error or engine.last_error or 'native_input_timeout'
-                    stages=dict(cloud_queue_ms=remaining_ms(fit_start,update.mono),
-                                cloud_prepare_ms=remaining_ms(update.fit_started,fit_start),
-                                cloud_worker_ms=remaining_ms(update.fit_finished,update.fit_started),
-                                cloud_wait_ms=remaining_ms(commit_start,update.fit_finished),
-                                cloud_commit_ms=remaining_ms(time.monotonic(),commit_start),
-                                source_lag_ms=remaining_ms(update.mono+update.clock.timeout,update.clock.deadline))
-                except (ValueError,KeyError,TypeError) as exc:
-                    engine._reject_cloud(exc)
-                    last_input_error='cloud:'+str(exc)
-                pending=None
-                map_ms=round(1000*(time.monotonic()-fit_start),2)
+                commit_pending()
             # A newer frame may have arrived while committing history.
             # Take the latest available observation, without queuing old fits.
             if pending is None and fitter:
@@ -423,6 +442,10 @@ def main():
                 if item[2]>engine.reset_mono:
                     input_one(item)
                     last_scan_receive=item[2]
+            # The worker may have finished during scan decoding. Consume
+            # at most one update per cycle before the expensive sweep.
+            if map_ms is None and pending is not None and pending.done():
+                commit_pending()
             # A scan-only tick can cross the next voxel arrival. Start its
             # fit before the search instead of leaving the worker idle.
             if fitter and pending is None and 'cloud' not in batch and not commands:
@@ -462,20 +485,28 @@ def main():
             snap=engine.snapshot(plan_start,planner=planner)
             computed=time.monotonic()
             if 'search_ms' in snap:
-                check_cost=min(MIN_CHECK_PERIOD,computed-plan_start)
+                check_cost=min(.10,max(.85*check_cost,computed-plan_start))
             if link:
                 packet=plan_packet(engine,snap,plan_start,last_input_error or engine.zone_error)
+                limiter=packet.get('limit')
                 # A completed replacement takes priority over a positive
                 # decision on its predecessor. Never suppress a veto.
                 if packet['reason']=='ready' and pending is not None and pending.done():
                     skipped_ready+=1
+                    skipped_ms+=1000*(computed-plan_start)
                     continue
                 packet['requested_at']=requested_at
+                packet['dispatch']=time.monotonic()
                 packet,data=encode_plan(packet)
                 link.send(data)
                 sent=time.monotonic()
                 if packet['reason']=='ready':
-                    planner.submit_refresh()
+                    # Keep checking the validated suffix, but defer optional
+                    # background A* near expiry. Never defer a required search.
+                    if packet['deadline']-sent > check_cost+MIN_CHECK_PERIOD:
+                        planner.submit_refresh()
+                    else:
+                        planner.refresh=None
                 else:
                     planner.invalidate()
                 snap.update(handoff=control_status,plan_permit=packet['reason'],requested_at=requested_at)
@@ -493,9 +524,11 @@ def main():
                 stamp=snap.get('deskewed_stamp')
                 timing.update(scan_received=last_scan_receive,scan_batch=len(scan_batch),
                     scan_drops=dropped.get('deskewed',0),skipped_ready=skipped_ready,
+                    skipped_check_ms=round(skipped_ms,2),
                     scan_queue_ms=remaining_ms(scan_start,last_scan_receive) if scan_batch and last_scan_receive else None,
                     scan_source_gap_ms=remaining_ms(stamp,last_used_stamp) if stamp and last_used_stamp else None)
                 skipped_ready=0
+                skipped_ms=0.
                 if stamp:last_used_stamp=stamp
                 timing['deskewed_left_ms']=remaining_ms(engine.scan.clock.deadline,sent)
                 for field in ('deskewed_stamp','deskewed_skew_ms','deskewed_obstacle_cells',
@@ -505,8 +538,11 @@ def main():
             if map_ms is not None:
                 timing.update(cloud_drops=dropped.get('cloud',0),
                               centre_recovered=engine.ground_fit.get('centre_recovered',0),
-                              single_scan_cells=len(engine.single_scan),
-                              single_scan_reviewing=len(engine.single_scan.intersection(engine.review_progress)))
+                              planes_reused=engine.ground_fit.get('planes_reused',0))
+            timing.update(transient_scan_cells=snap.get('transient_scan_cells'),
+                          start_zone_history_cells=snap.get('start_zone_history_cells'),
+                          unresolved_cells=snap.get('unresolved_cells'),
+                          sweep_ms=snap['sweep'].get('compute_ms'))
             if reported_rolls!=snap['roll_count']:
                 timing.update(roll_centre_xy=engine.area_centre.tolist(),
                               roll_source_stamp=snap['last_roll_stamp'])
@@ -518,6 +554,8 @@ def main():
             if link:
                 deadline=packet.get('deadline')
                 timing.update(permit=packet['reason'],requested_at=requested_at,
+                              deadline_source=limiter,started=plan_start,
+                              dispatch_ms=remaining_ms(sent,computed),
                               plan_left_ms=remaining_ms(deadline,sent) if deadline is not None else None,
                               previous_left_ms=remaining_ms(previous_deadline,sent) if previous_deadline is not None else None)
                 previous_deadline=deadline
@@ -561,8 +599,10 @@ def main():
             # Prepare only after the private motion packet has been sent.
             # Bound serialization of dense marker layers independently of
             # pose checks. Path, stop signals and timing logs remain per tick.
-            if sent>=next_visual or new_failure or (not snap['valid'] and display_source is not None):
-                next_visual=sent+.20
+            short = (previous_deadline is not None and
+                     previous_deadline-sent <= check_cost+MIN_CHECK_PERIOD)
+            if (sent>=next_visual and (not short or sent>=next_visual+.08)) or new_failure or (not snap['valid'] and display_source is not None):
+                next_visual=sent+.40
                 if engine.display_returns is not display_source:
                     display_source = engine.display_returns if snap['valid'] else None
                     samples = display_samples(display_source)

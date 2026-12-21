@@ -2,6 +2,12 @@
 from collections import deque
 import zlib
 import numpy as np
+from scipy.spatial import cKDTree
+
+
+def repeated_hit(cell, stamp, previous):
+    """Current plus two other accepted frames in a five-frame window."""
+    return sum(0 < stamp-t <= .35 and cell in hits for t,hits in previous) >= 2
 
 
 class Deskewed:
@@ -15,9 +21,14 @@ class Deskewed:
         self.queue = deque(maxlen=6)
         self.unknown = {}
         self.hits = {}
+        self.previous = deque(maxlen=4)
         self.support = {}
         self.last_crc = None
         self.error = 'waiting_for_deskewed'
+
+    def break_sequence(self):
+        self.previous.clear()
+        self.support.clear()
 
     def observe(self, stamp, frame, points, mono):
         if frame != self.s['fixed_frame']:
@@ -30,30 +41,33 @@ class Deskewed:
         if not len(a):
             raise ValueError('empty_deskewed_cloud')
         if not self.clock.valid(mono):
-            self.support.clear()
+            self.break_sequence()
         self.clock.observe(stamp,frame,mono)
         crc = zlib.crc32(np.ascontiguousarray(a))
         if crc==self.last_crc:
             raise ValueError('deskewed_repeated_content')
         self.last_crc = crc
         if len(self.queue)==self.queue.maxlen:
-            self.support.clear()
+            self.break_sequence()
         self.queue.append((stamp,mono,a))
         self.error = None
 
     def reject(self, reason):
-        self.reset()
+        # Invalid data cannot remove a current obstruction.
+        self.clock.invalidate()
+        self.queue.clear()
+        self.break_sequence()
         self.error = str(reason)
 
     def fuse(self, engine, now, out):
         stamp = self.clock.last
         if not self.clock.valid(now):
-            self.support.clear()
+            self.break_sequence()
             return self.error or 'deskewed_timeout'
         skew = self.s['max_pair_skew_s']
         out.update(deskewed_stamp=stamp,deskewed_skew_ms=round((stamp-engine.source_stamp)*1000,2))
         if abs(stamp-engine.source_stamp)>skew or abs(stamp-engine.pose['stamp'])>skew:
-            self.support.clear()
+            self.break_sequence()
             return 'deskewed_time_mismatch'
         trace = engine.fit_trace
         if 'scan_reference' not in trace:
@@ -66,16 +80,24 @@ class Deskewed:
             if (received<=engine.reset_mono or now-received>self.clock.timeout
                     or abs(t-engine.source_stamp)>skew or abs(t-engine.pose['stamp'])>skew):
                 stale = True
-                self.support.clear()
+                self.break_sequence()
                 continue
             self._classify(a,t,engine)
         self.unknown = {c:t for c,t in self.unknown.items() if stamp-t<=.30}
         out["deskewed_unreferenced_cells"]=len(self.unknown)
-        self.hits = {c:t for c,t in self.hits.items()
-                     if stamp-t<=.30 and c in engine.hazard_stamps}
+        # Require three distinct, paired successors as well as a newer
+        # factory map. Missing inputs and repeated checks do not age a veto.
+        if len(self.previous)>=3 and not stale:
+            newest_three = self.previous[-3][0]
+            self.hits = {c:t for c,t in self.hits.items()
+                         if stamp-t<=.30 or min(engine.source_stamp,newest_three)<=t}
         self.support = {c:q for c,q in self.support.items()
                         if c in engine.hazard_stamps and stamp-q[-1]<=.35}
+        # A transient veto lasts through a newer paired voxel observation.
+        # Never age it out on an expired or missing input.
         combined = engine.voxel_obstacles | self.hits.keys()
+        out['transient_scan_cells'] = len(self.hits.keys()-engine.hazard_stamps.keys()
+                                          -engine.voxel_obstacles-engine.low_returns)
         if combined != engine.obstacles:
             engine.obstacles = combined
             engine._projection = None
@@ -109,24 +131,36 @@ class Deskewed:
             return set(map(tuple,cells[mask].tolist()))
         self.unknown.update(dict.fromkeys(keys(near & ~np.isfinite(dz)),stamp))
         hazards = keys(hit)
+        # Only other obstacle returns count as structure. A ground point
+        # nearby (or a duplicate XYZ) cannot confirm an isolated spike.
+        structured = set()
+        if hazards - engine.hazard_stamps.keys() - engine.voxel_obstacles:
+            xyz = np.unique(a[hit],axis=0)
+            if len(xyz)>1:
+                distance = cKDTree(xyz).query(xyz,k=2)[0][:,1]
+                structured = set(map(tuple,np.floor(xyz[distance<=.20,:2]/res).astype(int).tolist()))
         for c in hazards:
-            if c in engine.hazard_stamps:
-                engine.single_scan.discard(c)
-            else:
-                engine.single_scan.add(c)
             self.hits[c] = stamp
             self.support.pop(c,None)
             engine.review_progress.pop(c,None)
+            # Current factory occupancy already vetoes the cell. Its last
+            # timestamp is transferred once when that occupancy disappears.
+            if c in engine.voxel_obstacles or c in engine.low_returns:
+                continue
+            if (c not in engine.hazard_stamps and c not in structured
+                    and not repeated_hit(c,stamp,self.previous)):
+                continue
             engine.hazard_stamps[c] = max(stamp,engine.hazard_stamps.get(c,0.))
             if engine.voxel_size_verified and c not in engine.mixed_columns:
                 engine.reviewable.add(c)
+        # Include empty frames: three hits ever is not three of five.
+        self.previous.append((stamp,hazards))
         # Require multiple distinct positive ground observations in the
         # exact column. Never treat a missed beam as clearing evidence.
         conflict = keys(near & ~clean)
         for c in conflict:
             self.support.pop(c,None)
-            if c in engine.single_scan:
-                engine.review_progress.pop(c,None)
+            engine.review_progress.pop(c,None)
         for c in (keys(clean)-conflict) & engine.hazard_stamps.keys():
             if stamp<=engine.hazard_stamps[c]:
                 continue

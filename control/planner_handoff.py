@@ -74,6 +74,7 @@ class Handoff:
         self.last_status = None
         self.cancel_reason = None
         self.active_request = None
+        self.active_limit = None
 
     def observe(self, msg):
         # Never wait for an SDK RPC in the DDS callback. A short press remains
@@ -108,11 +109,19 @@ class Handoff:
                                 active_deadline=old_deadline, packet_deadline=self.packet.get('deadline'),
                                 received=self.received_at, packet_started=self.packet.get('started'),
                                 packet_reason=self.packet.get('reason'))
+        self.stop_detail['packet_limit'] = self.packet.get('limit')
+        self.stop_detail['active_limit'] = self.active_limit
+        dispatch = self.packet.get('dispatch')
+        if self.received_at is not None and dispatch is not None:
+            self.stop_detail['dispatch_to_read_ms'] = round((self.received_at-dispatch)*1000,3)
+        if old_deadline is not None:
+            self.stop_detail['active_left_ms'] = round((old_deadline-decision)*1000,3)
         # A gesture during a blocking release cannot re-arm the next cycle.
         with self.lock:
             self.gate.cancel(reason)
         self.next_send = 0.
         self.active_request = None
+        self.active_limit = None
 
     def receive(self):
         # SOCK_SEQPACKET preserves boundaries. Never skip a stop between
@@ -244,6 +253,7 @@ class Handoff:
                 self.cancel('authorization_lost')
                 self.stop_detail['cause'] = 'expired_during_renewal'
                 return
+        self.active_limit = self.packet.get('limit')
         if now < self.next_send:
             return
         if self.request_time() != request:

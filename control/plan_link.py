@@ -38,15 +38,17 @@ def plan_packet(engine, snap, started, input_error):
             or sweep['state'] != 'clear' or sweep['first_block'] is not None
             or sweep['requested_candidate'] != snap['candidate'] or not any(snap['candidate'])):
         return dict(packet, reason='route_only_or_at_goal')
-    deadline = min(started + MAX_AGE, engine.pose_clock.deadline, engine.voxel_clock.deadline)
+    limits = dict(plan=started+MAX_AGE,pose=engine.pose_clock.deadline,
+                  voxel=engine.voxel_clock.deadline)
     scan = getattr(engine,'scan',None)
     if (scan is None or not scan.clock.valid(started) or scan.clock.last is None
             or snap.get('deskewed_stamp') != scan.clock.last):
         return dict(packet,reason='deskewed_timeout')
-    deadline = min(deadline,scan.clock.deadline)
+    limits["deskewed"] = scan.clock.deadline
     if engine.direction is not None:
-        deadline = min(deadline, engine.direction[1])
-    return dict(packet, reason='ready', deadline=deadline, twist=snap['candidate'])
+        limits['direction'] = engine.direction[1]
+    source = min(limits,key=limits.get)
+    return dict(packet, reason='ready', deadline=limits[source], limit=source, twist=snap['candidate'])
 
 
 def checked_twist(packet, now):

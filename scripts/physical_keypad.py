@@ -11,7 +11,7 @@ KEYS = {'7':(1,1),'8':(1,0),'9':(1,-1),'4':(0,1),'5':(0,0),'6':(0,-1),
 REASONS = dict(waiting_for_deskewed_ground='等待去畸变点云复核',column_conflict='同格有冲突回波', incomplete_quadrants='四象限未覆盖',
     neighbour_conflict='邻格有冲突回波', neighbour_missing='邻格缺测', coverage_edge='覆盖边缘',
     previous_xyz_not_reclassified='原风险位置未确认为地面', repeated_cloud='体素重复',
-    waiting_for_viewpoint='等待不同视角', collecting_frames='正在累计', ground_missing='地面缺测',
+    collecting_frames='正在累计', ground_missing='地面缺测',
     waiting_for_new_cloud='等待新体素', obstacle='当前有障碍', low_return='当前有低矮回波',
     missing_review_evidence='缺少复核证据', invalid_observation='观测无效',review_ended='复核已结束')
 
