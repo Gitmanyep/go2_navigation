@@ -87,7 +87,6 @@ def main():
     marker_pub=rospy.Publisher('/go2/native/status_text',Marker,queue_size=1)
     tf_pub=rospy.Publisher('/tf',TFMessage,queue_size=1)
     counts,errors=Counter(),Counter()
-    cleanup_totals=Counter()
     received,details={},{}
     position=[0.,0.,0.]
     def header(h):
@@ -102,17 +101,8 @@ def main():
                 is_bigendian=m.is_bigendian,point_step=m.point_step,row_step=m.row_step,
                 data=bytes(m.data),is_dense=m.is_dense)
             out.fields=[PointField(name=f.name,offset=f.offset,datatype=f.datatype,count=f.count) for f in m.fields]
-            if k=='cloud_deskewed':
-                if raw_deskewed.get_num_connections():raw_deskewed.publish(out)
-                started=time.monotonic()
-                layout,cleanup=compact_registered_cloud(out)
-                out=PointCloud2(header=out.header,fields=out.fields,
-                               is_bigendian=out.is_bigendian,**layout)
-                cleanup['processing_ms']=round((time.monotonic()-started)*1000,3)
-                for field in ('input_points','input_bytes','removed_zero_points','removed_nonfinite_points','output_points','output_bytes'):
-                    cleanup_totals[field]+=cleanup[field]
-                details[k]=dict(points=out.width*out.height,frame=m.header.frame_id,cleanup=cleanup)
-            else:details[k]=dict(points=m.width*m.height,frame=m.header.frame_id,
+            if k!='cloud_deskewed':
+                details[k]=dict(points=m.width*m.height,frame=m.header.frame_id,
                                 fields=[f.name for f in m.fields])
             return out
         if isinstance(m,PoseStamped_):
@@ -189,6 +179,48 @@ def main():
                 odom_stats=(count,received_at,info,failed,error)
             time.sleep(.015)
 
+    # Keep registered scans out of the serial voxel decode / visualisation
+    # loop. This reader owns all scan counters and publishes complete snapshots.
+    scan_reader=readers.pop('cloud_deskewed')
+    scan_stats=(0,None,None,0,None,{})
+    def scan_loop():
+        nonlocal scan_stats
+        count,received_at,info,failed,error,totals=scan_stats
+        totals=Counter(totals)
+        previous=None
+        with (args.output/'deskewed_samples.jsonl').open('w',buffering=1) as log:
+            while not rospy.is_shutdown():
+                for m in scan_reader.take(1):
+                    if isinstance(m,InvalidSample):continue
+                    now=time.monotonic()
+                    try:
+                        raw=convert('cloud_deskewed',m)
+                        stamp=raw.header.stamp.to_sec()
+                        before=time.monotonic()
+                        layout,cleanup=compact_registered_cloud(raw)
+                        out=PointCloud2(header=raw.header,fields=raw.fields,
+                                        is_bigendian=raw.is_bigendian,**layout)
+                        cleanup['processing_ms']=round((time.monotonic()-before)*1000,3)
+                        pubs['cloud_deskewed'].publish(out)
+                        published=time.monotonic()
+                        count+=1
+                        received_at=now
+                        for key,value in cleanup.items():
+                            if key!='processing_ms':totals[key]+=value
+                        info=dict(points=out.width*out.height,frame=m.header.frame_id,cleanup=cleanup)
+                        sample=dict(source_stamp=stamp,receive_monotonic_s=now,
+                                    publish_monotonic_s=published,points=info['points'],
+                                    source_gap_ms=round((stamp-previous)*1000,3) if previous else None)
+                        previous=stamp
+                        if raw_deskewed.get_num_connections():raw_deskewed.publish(raw)
+                    except (AttributeError,TypeError,ValueError,OverflowError) as exc:
+                        failed+=1
+                        error=str(exc)
+                        sample=dict(receive_monotonic_s=now,error=error)
+                    scan_stats=(count,received_at,info,failed,error,dict(totals))
+                    log.write(json.dumps(sample)+'\n')
+                time.sleep(.004)
+
     if cfg['radar_on'] and not args.no_radar_on:
         switch=ChannelPublisher('rt/utlidar/switch',String_);switch.Init()
         time.sleep(.5);switch.Write(String_('ON'))
@@ -196,11 +228,15 @@ def main():
     voxel_samples=(args.output/'voxel_samples.jsonl').open('a',buffering=1) if args.voxel else None
     odometry=threading.Thread(target=odometry_loop,name='native-odom',daemon=True)
     odometry.start()
+    scan_thread=threading.Thread(target=scan_loop,name='native-deskewed',daemon=True)
+    scan_thread.start()
     next_report=time.monotonic()
     with (args.output/'status.jsonl').open('a',buffering=1) as log:
         while not rospy.is_shutdown():
             if not odometry.is_alive() and not rospy.is_shutdown():
                 raise RuntimeError('odometry_reader_exited')
+            if not scan_thread.is_alive() and not rospy.is_shutdown():
+                raise RuntimeError('deskewed_reader_exited')
             for k,reader in readers.items():
                 for m in reader.take(1):
                     if isinstance(m,InvalidSample):
@@ -218,6 +254,14 @@ def main():
                 visuals.offer(time.monotonic(),voxel_header.frame_id,voxel_header.stamp.to_sec(),voxel_resolution,None)
                 voxel_active=False
             if time.monotonic()>=next_report:
+                count,received_at,info,failed,error,cleanup_totals=scan_stats
+                if received_at is not None:
+                    counts['cloud_deskewed']=count
+                    received['cloud_deskewed']=received_at
+                    details['cloud_deskewed']=info
+                if failed:
+                    errors['cloud_deskewed']=failed
+                    details['cloud_deskewed_error']=error
                 count,received_at,info,failed,error=odom_stats
                 if received_at is not None:
                     counts['odom'],received['odom'],details['odom']=count,received_at,info

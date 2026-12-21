@@ -288,6 +288,13 @@ class NavigationTimingTests(unittest.TestCase):
         self.assertAlmostEqual(check_delay(0., .02, {'odom'}, ()), .08)
         self.assertAlmostEqual(check_delay(0., .02, {'metadata'}, ()), .08)
 
+    def test_registered_scan_wakes_before_short_deadline(self):
+        from native.obstacle_node import scan_delay
+        self.assertEqual(scan_delay(0.,.01,.04,.06,.03,False),0.)
+        self.assertEqual(scan_delay(0.,.01,.04,None,.03,True),0.)
+        self.assertAlmostEqual(scan_delay(0.,.01,.04,.22,.03,False),.015)
+        self.assertEqual(scan_delay(0.,.01,0.,.22,.03,False),0.)
+
     def test_new_input_advances_check_but_rate_is_bounded(self):
         for kind in ('cloud', 'direction'):
             self.assertAlmostEqual(check_delay(0., .02, {kind}, ()), .03)

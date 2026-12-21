@@ -20,6 +20,9 @@ PLAN_WAIT_S = 1.
 # Two control periods of headroom on acquisition only. Never extend a lease
 # or apply this threshold to renewals after the operator has handed over.
 ACQUIRE_RESERVE_S = .10
+# One additional command period for the ownership RPC. This is a
+# precondition, never added to a packet deadline or the gesture window.
+TRANSFER_BUDGET_S = .05
 # Only missing/late data can be waited out. An explicit stop, a blocked
 # sweep or an invalid goal cancels the pending gesture.
 WAITABLE = {'waiting_for_deskewed', 'deskewed_timeout', 'deskewed_time_mismatch',
@@ -141,8 +144,38 @@ class Handoff:
 
     def permit_acquisition(self, request):
         self.receive()
-        return (self.request_time() == request
-                and acquisition_state(self.packet, request, time.monotonic()) == 'ready')
+        return self.request_time() == request and self.transfer_ready(request)
+
+    def transfer_ready(self, request):
+        now = time.monotonic()
+        return (acquisition_state(self.packet, request, now) == 'ready'
+                and self.packet['deadline']-now >= ACQUIRE_RESERVE_S+TRANSFER_BUDGET_S)
+
+    def finish_transfer(self, request):
+        """The backend has confirmed ownership and zero. No motion yet."""
+        now = time.monotonic()
+        if checked_twist(self.packet, now) is None:
+            return False
+        # Only bridge a short headroom dip, never a gap in permission.
+        # Do not use the backend's generic five-second arm deadline.
+        end = min(now+TRANSFER_BUDGET_S, request+PLAN_WAIT_S,
+                  self.packet['deadline'], self.client.arm_deadline)
+        for _ in range(10):
+            if self.request_time()!=request or not self.client.api_owned:
+                return False
+            now = time.monotonic()
+            if now>=end or checked_twist(self.packet,now) is None:
+                return False
+            if acquisition_state(self.packet,request,now)=='ready':
+                return True
+            end = min(end,self.packet['deadline'])
+            # Poll only within this single transfer. A veto read by
+            # receive() is latched even if a ready packet follows it.
+            if select.select([self.link],[],[],min(.005,end-now))[0]:
+                self.receive()
+        return (self.request_time()==request and self.client.api_owned
+                and time.monotonic()<end
+                and acquisition_state(self.packet,request,time.monotonic())=='ready')
 
     def step(self):
         self.receive()
@@ -158,6 +191,8 @@ class Handoff:
                 return
             if state != 'ready':
                 self.cancel(state)
+                return
+            if not self.transfer_ready(request):
                 return
             try:
                 self.client.arm(permit=lambda: self.permit_acquisition(request))
@@ -180,8 +215,9 @@ class Handoff:
             if not self.client.armed and not self.client.api_owned:
                 # A query outlasted its packet. Only wait before ownership.
                 return
-            if state != 'ready' or not self.client.armed:
-                self.cancel('arming_plan_lost')
+            if not self.client.armed or not self.finish_transfer(request):
+                if self.client.armed or self.client.api_owned:
+                    self.cancel('arming_plan_lost' if self.request_time()==request else 'arming_cancelled')
                 return
             self.active_request = request
         elif self.active_request != request or self.client.needs_release():
@@ -213,9 +249,11 @@ class Handoff:
         if self.request_time() != request:
             self.cancel('manual_input')
             return
-        if acquiring and time.monotonic() >= request + PLAN_WAIT_S:
-            self.cancel('plan_wait_timeout')
-            return
+        if acquiring:
+            state = acquisition_state(self.packet,request,time.monotonic())
+            if state != 'ready':
+                self.cancel('arming_plan_lost' if state=='waiting_for_plan' else state)
+                return
         if self.client.Move(*twist) != 0:
             raise RuntimeError('planner_move_failed')
         self.next_send = now + .05

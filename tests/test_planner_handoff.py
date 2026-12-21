@@ -356,6 +356,66 @@ class HandoffTests(unittest.TestCase):
         self.avoid.UseRemoteCommandFromApi.assert_not_called()
         self.avoid.Move.assert_not_called()
 
+    def test_reserve_for_transfer_before_mode_query(self):
+        self.tx.send(json.dumps(dict(started=self.now,deadline=self.now+.14602,
+            reason='ready',twist=[.1,0.],requested_at=1.3)).encode())
+        self.controller.step()
+        self.avoid.SwitchGet.assert_not_called()
+        self.assertTrue(self.controller.gate.tracking_requested)
+        self.now+=.03
+        self.plan(self.now)
+        self.controller.step()
+        self.assertTrue(self.client.api_owned)
+
+    def transfer_with_delayed_rpc(self, response):
+        def rpc(enabled):
+            if enabled:
+                self.now+=.16  # 90 ms remain on the original packet
+            return 0
+        def wait(*args):
+            self.now+=.003
+            response()
+            return [self.controller.link],[],[]
+        self.avoid.UseRemoteCommandFromApi.side_effect=rpc
+        self.plan(self.now)
+        with patch('planner_handoff.select.select',side_effect=wait):
+            self.controller.step()
+
+    def test_post_transfer_requires_fresh_successor_at_zero(self):
+        self.transfer_with_delayed_rpc(lambda:self.plan(self.now))
+        self.assertEqual(self.avoid.Move.call_args_list,
+                         [call(0.,0.,0.),call(0.,0.,0.),call(.1,0.,0.)])
+        self.assertEqual(self.client.arm_deadline,self.now+.25)
+
+    def test_post_transfer_never_waits_through_block(self):
+        self.transfer_with_delayed_rpc(lambda:self.plan(self.now,'sweep_blocked'))
+        self.assertFalse(self.client.api_owned)
+        self.assertEqual(self.controller.stop_detail['reason'],'sweep_blocked')
+        self.assertNotIn(call(.1,0.,0.),self.avoid.Move.call_args_list)
+
+    def test_manual_input_during_zero_wait_cancels_acquisition(self):
+        def interrupt():
+            self.controller.gate.observe(NEUTRAL,Y,self.now)
+            self.plan(self.now)
+        self.transfer_with_delayed_rpc(interrupt)
+        self.assertFalse(self.client.api_owned)
+        self.assertFalse(self.controller.gate.tracking_requested)
+        self.assertNotIn(call(.1,0.,0.),self.avoid.Move.call_args_list)
+
+    def test_post_transfer_silence_does_not_allow_motion(self):
+        self.transfer_with_delayed_rpc(lambda:None)
+        self.assertFalse(self.client.api_owned)
+        self.assertEqual(self.controller.stop_detail['reason'],'arming_plan_lost')
+        self.assertNotIn(call(.1,0.,0.),self.avoid.Move.call_args_list)
+
+    def test_post_transfer_late_packet_cannot_authorize(self):
+        def late():
+            self.now+=.055
+            self.plan(self.now)
+        self.transfer_with_delayed_rpc(late)
+        self.assertFalse(self.client.api_owned)
+        self.assertNotIn(call(.1,0.,0.),self.avoid.Move.call_args_list)
+
     def test_expiry_and_zero_failure_still_release(self):
         self.plan(self.now)
         self.controller.step()

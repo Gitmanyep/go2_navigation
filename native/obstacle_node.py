@@ -91,6 +91,14 @@ def check_delay(start, now, latest, events):
     return max(0.,start+(MIN_CHECK_PERIOD if urgent else CHECK_PERIOD)-now)
 
 
+def scan_delay(start, now, delay, previous_deadline, check_cost, acquiring):
+    """Spend at most one check budget waiting for an already queued scan."""
+    if acquiring or (previous_deadline is not None and
+                     previous_deadline-now <= MIN_CHECK_PERIOD+check_cost):
+        return 0.
+    return min(delay,max(0.,start+.025-now))
+
+
 def refresh_delay(now, deadline, previous, cost, urgent):
     """Do not start a redundant search that cannot outlive the active map.
     Only wait for an in-flight replacement; never wait past the old permit.
@@ -313,6 +321,9 @@ def main():
                 goal=engine.goal.tolist() if engine.goal is not None else None))+'\n')
     start=0.
     previous_send=previous_deadline=None
+    skipped_ready=0
+    last_scan_receive=None
+    last_used_stamp=None
     tracking=TrackingLog()
     previous_failure=None
     display_source = samples = None
@@ -328,6 +339,9 @@ def main():
                     if pending is not None and pending.done():break
                     if fitter and pending is None and 'cloud' in latest:break
                     delay=check_delay(start,now,latest,events or scans)
+                    if scans:
+                        delay=scan_delay(start,now,delay,previous_deadline,check_cost,
+                                         requested_at is not None and owner=='MANUAL')
                     if pending is not None and delay<=0:
                         delay=refresh_delay(now,engine.voxel_clock.deadline,previous_deadline,
                                             check_cost,events or scans or 'direction' in latest)
@@ -383,9 +397,21 @@ def main():
                         if 'direction' in latest and not events and not commands:
                             batch['direction']=latest.pop('direction')
                     if newer_pose is not None:input_one(newer_pose)
+            # Commit and preparing a new fit can take most of a scan period.
+            # Include arrivals during that work without crossing a reset.
+            with wake:
+                if not events:
+                    scan_batch.extend(scans)
+                    scans.clear()
+                    newer_pose=latest.pop('odom',None)
+                else:
+                    newer_pose=None
+            if newer_pose is not None:input_one(newer_pose)
+            scan_start=time.monotonic()
             for item in scan_batch:
                 if item[2]>engine.reset_mono:
                     input_one(item)
+                    last_scan_receive=item[2]
             if 'direction' in batch:input_one(batch['direction'])
             for e in commands:
                 if e[0]!='floor':input_one(e)
@@ -423,6 +449,7 @@ def main():
                 # A completed replacement takes priority over a positive
                 # decision on its predecessor. Never suppress a veto.
                 if packet['reason']=='ready' and pending is not None and pending.done():
+                    skipped_ready+=1
                     continue
                 packet['requested_at']=requested_at
                 packet,data=encode_plan(packet)
@@ -444,6 +471,13 @@ def main():
                         voxel_left_ms=remaining_ms(engine.voxel_clock.deadline,sent),
                         direction_left_ms=remaining_ms(engine.direction[1],sent) if engine.direction is not None else None)
             if engine.scan:
+                stamp=snap.get('deskewed_stamp')
+                timing.update(scan_received=last_scan_receive,scan_batch=len(scan_batch),
+                    scan_drops=dropped.get('deskewed',0),skipped_ready=skipped_ready,
+                    scan_queue_ms=remaining_ms(scan_start,last_scan_receive) if scan_batch and last_scan_receive else None,
+                    scan_source_gap_ms=remaining_ms(stamp,last_used_stamp) if stamp and last_used_stamp else None)
+                skipped_ready=0
+                if stamp:last_used_stamp=stamp
                 timing['deskewed_left_ms']=remaining_ms(engine.scan.clock.deadline,sent)
                 for field in ('deskewed_stamp','deskewed_skew_ms','deskewed_obstacle_cells',
                               'deskewed_only_cells','voxel_veto_cells'):
