@@ -11,6 +11,11 @@ def live_settings(settings):
     # checked twist on its way to the robot.
     if settings.get('ground_model') != 'local' or settings.get('footprint_shape') != 'rectangle':
         raise ValueError('local_ground_and_rectangular_sweep_required')
+    if (settings.get('topics',{}).get('deskewed')!='/go2/native/cloud_deskewed'
+            or settings['topics'].get('cloud')!='/go2/native/voxel_decoded'
+            or settings.get('fixed_frame')!='odom' or not settings.get('use_latest_voxel_snapshot')
+            or not settings.get('history_ground_review')):
+        raise ValueError('live_requires_registered_obstacles_and_voxel_ground')
     return dict(settings, candidate_max_speed_mps=min(MAX_FORWARD, settings['candidate_max_speed_mps']),
                 candidate_max_yaw_rps=min(MAX_YAW, settings['candidate_max_yaw_rps']),
                 input_timeout_s=min(.5, settings['input_timeout_s']),
@@ -34,6 +39,11 @@ def plan_packet(engine, snap, started, input_error):
             or sweep['requested_candidate'] != snap['candidate'] or not any(snap['candidate'])):
         return dict(packet, reason='route_only_or_at_goal')
     deadline = min(started + MAX_AGE, engine.pose_clock.deadline, engine.voxel_clock.deadline)
+    scan = getattr(engine,'scan',None)
+    if (scan is None or not scan.clock.valid(started) or scan.clock.last is None
+            or snap.get('deskewed_stamp') != scan.clock.last):
+        return dict(packet,reason='deskewed_timeout')
+    deadline = min(deadline,scan.clock.deadline)
     if engine.direction is not None:
         deadline = min(deadline, engine.direction[1])
     return dict(packet, reason='ready', deadline=deadline, twist=snap['candidate'])

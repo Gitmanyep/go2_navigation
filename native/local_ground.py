@@ -415,6 +415,11 @@ def estimate(points, centre, anchor, settings, voxel_size, *, focus=None, trace=
 
     # Project only short distances for *hazard* detection near a wall/step.
     distance, nearest = distance_transform_edt(~connected, return_indices=True)
+    if trace is not None and settings.get('topics',{}).get('deskewed'):
+        ry,rx = nearest
+        surface = height[ry,rx] + res*(gx[ry,rx]*(xx-rx)+gy[ry,rx]*(yy-ry))
+        surface[distance>2] = np.nan
+        trace['scan_reference'] = surface,low,connected
     ny, nx = nearest[:,y,x]
     reference = (height[ny,nx] + res*(gx[ny,nx]*(x-nx) + gy[ny,nx]*(y-ny)))
     reference[distance[y,x] > 2] = np.nan

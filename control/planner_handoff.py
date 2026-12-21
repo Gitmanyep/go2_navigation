@@ -22,7 +22,8 @@ PLAN_WAIT_S = 1.
 ACQUIRE_RESERVE_S = .10
 # Only missing/late data can be waited out. An explicit stop, a blocked
 # sweep or an invalid goal cancels the pending gesture.
-WAITABLE = {'waiting_for_native_inputs', 'native_input_timeout',
+WAITABLE = {'waiting_for_deskewed', 'deskewed_timeout', 'deskewed_time_mismatch',
+            'deskewed_backlog', 'waiting_for_native_inputs', 'native_input_timeout',
             'source_repeated_or_backlogged', 'voxel_odometry_time_mismatch'}
 
 

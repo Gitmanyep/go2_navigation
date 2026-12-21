@@ -2,7 +2,8 @@
   "fixed_frame": "odom",
   "body_frame": "base_link",
   "topics": {
-    "cloud": "/go2/native/voxel_decoded"
+    "cloud": "/go2/native/voxel_decoded",
+    "deskewed": "/go2/native/cloud_deskewed"
   },
   "floor_z_m": null,
   "auto_floor": true,

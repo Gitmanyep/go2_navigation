@@ -13,6 +13,7 @@ import zlib
 import numpy as np
 from scipy.ndimage import distance_transform_edt, binary_dilation, label, maximum_filter
 from scipy.spatial.transform import Rotation
+from native.deskewed import Deskewed
 from native.pure_pursuit import select_arc
 from native.footprint_sweep import check_sweep, initial_body_overlap
 from native.local_ground import (estimate as estimate_ground, nearby_floor,
@@ -679,6 +680,8 @@ class ObstaclePreview:
         self.latch_direction_goal = latch_direction_goal
         self.direction_target = None
         self.voxel_clock = StreamLease(timeout=self.s['input_timeout_s'])
+        self.scan = (Deskewed(self.s,StreamLease(.25))
+                     if self.s.get('topics',{}).get('deskewed') else None)
         self.pose_clock = StreamLease(timeout=self.s['pose_timeout_s'])
         self.pose = None
         self.floor_z = self.s.get('floor_z_m')
@@ -714,6 +717,9 @@ class ObstaclePreview:
         self.roll_since = None
         self.fit_trace = {}
         self._break_review()
+        self.voxel_obstacles = set()
+        if self.scan:
+            self.scan.reset()
         self.recheck = None
         if mono is not None:
             self.reset_mono = max(self.reset_mono, mono)
@@ -818,6 +824,9 @@ class ObstaclePreview:
             if cell in self.mixed_columns and not _reclassified(
                     self.mixed_columns[cell],observed.get(cell,set()),self.current_voxel_size):
                 self.review_block[cell] = 'previous_xyz_not_reclassified'
+                continue
+            if self.scan and not self.scan.confirms(cell,self.hazard_stamps[cell]):
+                self.review_block[cell] = 'waiting_for_deskewed_ground'
                 continue
             count, start, received, origin = self.review_progress.get(cell, (0,stamp,mono,pos))
             if _review_complete(count+1,stamp-start,mono-received,math.dist(origin,pos)):
@@ -1168,6 +1177,7 @@ class ObstaclePreview:
             self.ground_index = update.ground_index
             self.low_returns = update.low_returns
             hazards = update.obstacles | self.low_returns
+            self.voxel_obstacles = update.obstacles
             self.hazard_stamps.update(dict.fromkeys(hazards, stamp))
             if self.s['history_ground_review'] and self.s.get('use_latest_voxel_snapshot'):
                 self._prepare_review(a,stamp,update.mono,hazards,update.measured_size)
@@ -1255,6 +1265,12 @@ class ObstaclePreview:
         if abs(self.source_stamp-self.pose['stamp']) > self.s['max_pair_skew_s']:
             self._break_review()
             out['reason'] = 'voxel_odometry_time_mismatch'; return out
+        if self.scan:
+            error = self.scan.fuse(self,mono,out)
+            if error:
+                self._break_review()
+                out['reason'] = error
+                return out
         self._review_history(pos[:2])
         out['history_cleared_total'] = self.history_cleared
         out['history_reviewing'] = len(self.review_progress)
@@ -1312,6 +1328,11 @@ class ObstaclePreview:
             declared = initial_body_overlap(self.s,dx,dy,yaw)
         else:
             declared = clearance_start
+        if self.scan and self.scan.unknown:
+            c = np.asarray(list(self.scan.unknown),int)-np.rint(origin/res).astype(int)
+            keep = (c>=0).all(axis=1) & (c<n).all(axis=1)
+            declared = declared.copy()
+            declared[c[keep,1],c[keep,0]] = False
         assumed_start = declared & inside & ~ground & ~blocked
         grid[assumed_start] = 0
         area_cells = int(inside.sum())
@@ -1444,6 +1465,9 @@ class ObstaclePreview:
                         if hit['refinement']=='rejected':
                             hit['refinement_detail'] = refinement_rejection(self.fit_trace,cell)
                         hit['ground_observed'] = cell in self.ground
+                        if self.scan:
+                            hit['deskewed_hit'] = cell in self.scan.hits
+                            hit['voxel_hit'] = cell in self.voxel_obstacles
                         if hit['kind']=='unresolved':
                             hit['history_reviewable'] = cell in self.reviewable
                             hit['history_frames'] = self.review_progress.get(cell,(0,))[0]

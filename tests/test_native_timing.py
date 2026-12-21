@@ -314,3 +314,47 @@ class NavigationTimingTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'source_repeated_or_backlogged'):
             lease.observe(1797324060.9490292, 'odom', 1647.829392166)
         self.assertIsNone(remaining_ms(lease.deadline, 1647.829392166))
+
+
+class RegisteredScanTests(unittest.TestCase):
+    """Lease and evidence rules only. No generated clouds or ROS."""
+    def setUp(self):
+        from control.plan_link import live_settings
+        self.cfg=json.loads((Path(__file__).resolve().parents[1]/'config/native_obstacle_plan.json').read_text())
+        self.engine=ObstaclePreview(live_settings(self.cfg),remote_start=True)
+
+    def test_live_requires_both_topics(self):
+        from control.plan_link import live_settings
+        del self.cfg['topics']['deskewed']
+        with self.assertRaises(ValueError):
+            live_settings(self.cfg)
+
+    def test_scan_is_required_and_limits_permission(self):
+        from control.plan_link import plan_packet
+        engine=self.engine
+        engine.voxel_clock.deadline=1.5
+        engine.pose_clock.deadline=1.3
+        snap=dict(reason='obstacle_only_path_preview',valid=True,start_clearance_override=False,
+            ground_fit=dict(state='connected'),path=[None,None],planned_distance_m=1.,
+            sweep=dict(state='clear',first_block=None,requested_candidate=[.1,0.]),candidate=[.1,0.])
+        def check(now):
+            return plan_packet(engine,snap,now,None)
+        self.assertEqual(check(1.)['reason'],'deskewed_timeout')
+        engine.scan.clock.observe(10.,'odom',1.)
+        self.assertEqual(check(1.)['reason'],'deskewed_timeout')
+        snap['deskewed_stamp']=10.
+        self.assertEqual(check(1.)['deadline'],1.25)
+        self.assertEqual(check(1.26)['reason'],'deskewed_timeout')
+        engine.scan.reject('invalid_deskewed_cloud')
+        self.assertEqual(check(1.)['reason'],'deskewed_timeout')
+
+    def test_clearance_needs_recent_support_after_last_hazard(self):
+        scan=self.engine.scan
+        scan.clock.last=10.3
+        scan.support[1]=[10.,10.1,10.2]
+        self.assertTrue(scan.confirms(1,9.9))
+        self.assertFalse(scan.confirms(1,10.))
+        scan.clock.last=11.
+        self.assertFalse(scan.confirms(1,9.9))
+        scan.reject('deskewed_timeout')
+        self.assertFalse(scan.confirms(1,9.9))

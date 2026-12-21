@@ -201,6 +201,7 @@ def main():
         ('footprint',Marker),('status',String)]}
 
     visuals=MarkerWorker('plan')
+    scans=deque(maxlen=6)
     wake=threading.Condition();latest={};events=deque(maxlen=20);metadata={};drops={}
     a.output.mkdir(parents=True,exist_ok=True)
     (a.output/'obstacle_settings.json').write_text(json.dumps(settings,indent=2)+'\n')
@@ -210,6 +211,12 @@ def main():
     def submit(kind,msg):
         item=(kind,msg,time.monotonic())
         with wake:
+            if kind=='deskewed':
+                if len(scans)==scans.maxlen:
+                    drops[kind]=drops.get(kind,0)+1
+                scans.append(item)
+                wake.notify()
+                return
             if kind in ('odom','cloud','metadata','direction'):
                 if kind in latest:drops[kind]=drops.get(kind,0)+1
                 latest[kind]=item
@@ -223,6 +230,9 @@ def main():
         rospy.Subscriber('/go2/obstacle_preview/floor_input',PointStamped,lambda m:submit('floor',m),queue_size=1),
         rospy.Subscriber('/go2/obstacle_preview/goal_input',PoseStamped,lambda m:submit('goal',m),queue_size=1),
         rospy.Subscriber('/go2/navigation/direction',String,lambda m:submit('direction',m),queue_size=1)]
+    if engine.scan:
+        subs.append(rospy.Subscriber(settings['topics']['deskewed'],PointCloud2,
+            lambda m:submit('deskewed',m),queue_size=4,buff_size=2**22))
     next_report=0.;last_input_error=None;direction_seq={}
     # Keep exactly one fit in flight. Incoming clouds overwrite a single
     # latest slot, never an unbounded executor queue.
@@ -248,6 +258,8 @@ def main():
                 if not engine.pose_input(m.header.stamp.to_sec(),[pp.x,pp.y,pp.z],
                                          [q.x,q.y,q.z,q.w],m.header.frame_id,m.child_frame_id,mono):
                     raise ValueError(engine.last_error)
+            elif kind=='deskewed':
+                engine.scan.observe(m.header.stamp.to_sec(),m.header.frame_id,pointcloud_xyz(m),mono)
             elif kind=='cloud':
                 fit_start=time.monotonic()
                 if len(m.data)>32000000:raise ValueError('oversized_voxel_message')
@@ -285,6 +297,9 @@ def main():
                 engine.set_direction(d['vector'] if d.get('valid') else [0,0,0],receipt)
         except (ValueError,KeyError,TypeError) as exc:
             error=last_input_error=kind+':'+str(exc)
+            if kind=='deskewed':
+                engine.scan.reject(exc)
+                engine._break_review()
             if kind=='cloud':engine.voxel_clock.invalidate(last_input_error)
             if kind=='odom':engine.pose_clock.invalidate(last_input_error)
             if kind in ('cloud','odom'):
@@ -312,14 +327,15 @@ def main():
                     now=time.monotonic()
                     if pending is not None and pending.done():break
                     if fitter and pending is None and 'cloud' in latest:break
-                    delay=check_delay(start,now,latest,events)
+                    delay=check_delay(start,now,latest,events or scans)
                     if pending is not None and delay<=0:
                         delay=refresh_delay(now,engine.voxel_clock.deadline,previous_deadline,
-                                            check_cost,events or 'direction' in latest)
+                                            check_cost,events or scans or 'direction' in latest)
                     if delay<=0:break
                     wake.wait(delay)
                 if rospy.is_shutdown():break
                 start=time.monotonic()
+                scan_batch=list(scans);scans.clear()
                 batch=dict(latest);latest.clear();commands=list(events);events.clear();dropped=dict(drops)
                 if pending is not None and not pending.done() and 'cloud' in batch:
                     latest['cloud']=batch.pop('cloud')
@@ -367,6 +383,9 @@ def main():
                         if 'direction' in latest and not events and not commands:
                             batch['direction']=latest.pop('direction')
                     if newer_pose is not None:input_one(newer_pose)
+            for item in scan_batch:
+                if item[2]>engine.reset_mono:
+                    input_one(item)
             if 'direction' in batch:input_one(batch['direction'])
             for e in commands:
                 if e[0]!='floor':input_one(e)
@@ -424,6 +443,11 @@ def main():
                         pose_left_ms=remaining_ms(engine.pose_clock.deadline,sent),
                         voxel_left_ms=remaining_ms(engine.voxel_clock.deadline,sent),
                         direction_left_ms=remaining_ms(engine.direction[1],sent) if engine.direction is not None else None)
+            if engine.scan:
+                timing['deskewed_left_ms']=remaining_ms(engine.scan.clock.deadline,sent)
+                for field in ('deskewed_stamp','deskewed_skew_ms','deskewed_obstacle_cells',
+                              'deskewed_only_cells','voxel_veto_cells'):
+                    timing[field]=snap.get(field)
             timing.update(stages)
             if reported_rolls!=snap['roll_count']:
                 timing.update(roll_centre_xy=engine.area_centre.tolist(),
@@ -523,6 +547,10 @@ def main():
                         fit['body_refined'],fit['body_candidates'],fit['sweep_refined'],fit['sweep_candidates'])
                 if settings.get('history_ground_review'):
                     label.text+=' | Review %d | Cleared %d'%(snap['history_reviewing'],snap['history_cleared_total'])
+            if 'deskewed_obstacle_cells' in snap:
+                label.text+='\nScan %d | Scan only %d | Voxel only %d | Skew %.0f ms'%(
+                    snap['deskewed_obstacle_cells'],snap['deskewed_only_cells'],
+                    snap['voxel_veto_cells'],snap['deskewed_skew_ms'])
             if snap['planned_distance_m'] is not None:
                 label.text+=' | Path end %.2f m'%snap['planned_distance_m']
                 if 'min_distance_m' in snap.get('edt', {}):
