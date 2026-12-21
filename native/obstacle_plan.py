@@ -678,6 +678,10 @@ def _search_reference(*, key, mono, stamp, settings, origin, xy, pos, target, gr
 class ObstaclePreview:
     def __init__(self, settings, *, latch_direction_goal=False, remote_start=False):
         self.s = settings_check(dict(settings))
+        # The older voxel-only preview has no motion link. Do not run its
+        # historical review or its coverage calculations on the fused path.
+        if self.s.get('topics',{}).get('deskewed'):
+            self.s['history_ground_review'] = False
         self.latch_direction_goal = latch_direction_goal
         self.direction_target = None
         self.voxel_clock = StreamLease(timeout=self.s['input_timeout_s'])
@@ -747,22 +751,22 @@ class ObstaclePreview:
         self.voxel_clock.invalidate()
 
     def _break_review(self):
+        if self.scan:
+            self.scan.break_sequence()
         self.review_progress = {}
         self.review_block = {}
         self.review_interruption = 'missing_review_evidence'
         self.review_sample = self.previous_review = None
 
     def _retire_voxels(self, current):
-        # The live factory snapshot owns current vetoes, not a second
-        # persistent layer. Preserve confirmed evidence on loss of coverage.
+        if self.scan:
+            return
+        # Only legacy voxel-only previews retain missing voxel occupancy.
         for c in (self.voxel_obstacles | self.low_returns) - current:
-            scan_stamp = self.scan.hits.get(c,0.) if self.scan else 0.
-            self.hazard_stamps[c] = max(self.source_stamp,scan_stamp)
+            self.hazard_stamps[c] = self.source_stamp
         for c in current & self.hazard_stamps.keys():
             del self.hazard_stamps[c]
             self.review_progress.pop(c,None)
-            if self.scan:
-                self.scan.support.pop(c,None)
 
     def _prepare_review(self, points, stamp, mono, hazards, size):
         coverage = self.fit_trace.get('coverage')
@@ -803,7 +807,6 @@ class ObstaclePreview:
         # Called only after snapshot() verifies the pose and cloud leases.
         # Several planner checks can share a single source observation.
         if self.review_sample is None:
-            self._finish_zone_reviews()
             return
         stamp, mono, _, _ = self.review_sample
         previous = self.previous_review
@@ -844,38 +847,10 @@ class ObstaclePreview:
                 continue
             count, start, received = self.review_progress.get(cell, (0,stamp,mono))
             progress[cell] = count+1, start, received
-            if self.scan and (cell in self.scan.unknown or not self.scan.confirms(cell,self.hazard_stamps[cell])):
-                self.review_block[cell] = 'waiting_for_deskewed_ground'
-                continue
             if _review_complete(count+1,stamp-start,mono-received):
                 cleared.append(cell)
         self.review_progress = progress
         self._clear_reviewed(cleared)
-
-    def _finish_zone_reviews(self):
-        # During A+B a new scan may complete an already validated voxel
-        # sequence immediately. Never count an extra voxel or waive a veto.
-        if (self.start_zone_centre is None or self.zone_press is None or not self.scan
-                or not self.review_progress or self.previous_review is None):
-            return
-        stamp, mono, _, _ = self.previous_review
-        if stamp != self.source_stamp or mono <= self.zone_press:
-            return
-        cx,cy = self.start_zone_centre
-        res = self.s['grid_resolution_m']
-        cleared = []
-        for cell,(count,start,received) in self.review_progress.items():
-            if (self.review_block.get(cell)!='waiting_for_deskewed_ground'
-                    or cell in self.obstacles or cell in self.low_returns
-                    or cell not in self.ground or cell in self.scan.unknown
-                    or not _review_complete(count,stamp-start,mono-received)):
-                continue
-            x,y = cell
-            if (start_zone_contains((x+.5)*res-cx,(y+.5)*res-cy,res,self.start_zone_radius)
-                    and self.scan.confirms(cell,self.hazard_stamps[cell])):
-                cleared.append(cell)
-        if cleared:
-            self._clear_reviewed(cleared)
 
     def _clear_reviewed(self, cleared):
         for cell in cleared:
@@ -917,8 +892,6 @@ class ObstaclePreview:
             return False
         self.recheck = (cell,now)
         self.review_progress.pop(cell,None)
-        if self.scan:
-            self.scan.support.pop(cell,None)
         self.review_block[cell] = 'waiting_for_new_cloud'
         return True
 
@@ -1080,6 +1053,7 @@ class ObstaclePreview:
             for cell in list(self.scan.hits):
                 if math.hypot((cell[0]+.5)*res-cx,(cell[1]+.5)*res-cy)>limit:
                     del self.scan.hits[cell]
+                    self.scan.confirmed.discard(cell)
         self.mixed_columns = {k:v for k,v in self.mixed_columns.items() if k in retained}
         self.area_centre = centre.copy()
         self.floor_pose = target.copy()
@@ -1234,7 +1208,9 @@ class ObstaclePreview:
             self.voxel_obstacles = update.obstacles
             if self.s['history_ground_review'] and self.s.get('use_latest_voxel_snapshot'):
                 self._prepare_review(a,stamp,update.mono,hazards,update.measured_size)
-            if self.s.get('use_latest_voxel_snapshot',False):
+            if self.scan:
+                self.obstacles = set(self.scan.hits)
+            elif self.s.get('use_latest_voxel_snapshot',False):
                 self.obstacles = update.obstacles
             else:
                 self.obstacles.update(update.obstacles)
@@ -1264,12 +1240,19 @@ class ObstaclePreview:
 
         ground = project(self.ground,self.ground_index) & inside
         obstacle = project(self.obstacles)
+        if self.scan:
+            # Structural conflicts and unobserved space are unknown, not
+            # orange inflated obstacles. Do not let the start mask erase them.
+            structure = project(self.scan.unverified)
+            ground &= ~structure
+            empty = np.zeros_like(inside)
+            return xy, inside, ground, obstacle, empty, empty, set(), structure
         low = project(self.low_returns)
         # Missing occupancy is not a clearing observation. Keep its clearance
         # until reset, but distinguish it from an obstacle in this snapshot.
         missing = self.hazard_stamps.keys() - self.obstacles - self.low_returns
         unresolved = project(missing)
-        layers = xy, inside, ground, obstacle, low, unresolved, missing
+        layers = xy, inside, ground, obstacle, low, unresolved, missing, np.zeros_like(inside)
         self._projection = key, layers
         return layers
 
@@ -1324,10 +1307,11 @@ class ObstaclePreview:
                 self._break_review()
                 out['reason'] = error
                 return out
-        self._review_history()
+        else:
+            self._review_history()
         out['history_cleared_total'] = self.history_cleared
         out['history_reviewing'] = len(self.review_progress)
-        xy, inside, ground, obstacle, low, unresolved, missing = self._project_evidence(
+        xy, inside, ground, obstacle, low, unresolved, missing, structure = self._project_evidence(
             grid.shape, origin, res, radius)
         uncertain = (low | unresolved) & ~obstacle
         occupied_or_outside = obstacle | uncertain | ~inside
@@ -1377,23 +1361,22 @@ class ObstaclePreview:
                 cx, cy = centre
                 declared = start_zone_contains(xy[:,:,0]-cx, xy[:,:,1]-cy, res, self.start_zone_radius)
                 if self.start_zone_centre is not None:
-                    out['start_zone_history_cells'] = int((unresolved & declared).sum())
+                    out['start_zone_unknown_cells'] = int((structure & declared).sum())
                 declared &= inside & ~obstacle & ~uncertain
         elif rectangular_start:
             declared = initial_body_overlap(self.s,dx,dy,yaw)
         else:
             declared = clearance_start
-        if self.scan and self.scan.unknown:
-            c = np.asarray(list(self.scan.unknown),int)-np.rint(origin/res).astype(int)
-            keep = (c>=0).all(axis=1) & (c<n).all(axis=1)
-            declared = declared.copy()
-            declared[c[keep,1],c[keep,0]] = False
+        if self.scan:
+            declared = declared & ~structure
+            clearance_start &= ~structure
+            grid[inside & structure] = -1
         assumed_start = declared & inside & ~ground & ~blocked
         grid[assumed_start] = 0
         area_cells = int(inside.sum())
         ground_cells = int(ground.sum())
         out.update(valid=True, reason='waiting_for_goal', grid=grid,
-                   assumed_start=assumed_start, uncertain=uncertain & inside,
+                   assumed_start=assumed_start, uncertain=(uncertain | structure) & inside,
                    ground_band_m=self.ground_band, ground_observed_cells=ground_cells, ground_fit=self.ground_fit,
                    ground_coverage_ratio=ground_cells/area_cells if area_cells else None,
                    ground_obstacle_overlap_cells=int((ground & obstacle).sum()),
@@ -1433,6 +1416,7 @@ class ObstaclePreview:
             if not (0 <= x < n and 0 <= y < n and inside[y,x]):
                 return 'outside'
             if obstacle[y,x]:return 'obstacle'
+            if structure[y,x]:return 'structure_unknown'
             if low[y,x]:return 'low_return'
             if unresolved[y,x]:return 'unresolved'
             if blocked[y,x]:return 'clearance'
@@ -1523,6 +1507,9 @@ class ObstaclePreview:
                         if self.scan:
                             hit['deskewed_hit'] = cell in self.scan.hits
                             hit['voxel_hit'] = cell in self.voxel_obstacles
+                            if cell in self.scan.unverified:
+                                hit['unknown_reason'] = self.scan.unknown_reason(self,cell)
+                                hit['ground_scan_frames'] = len(self.scan.support.get(cell,()))
                         if hit['kind']=='unresolved':
                             hit['history_reviewable'] = cell in self.reviewable
                             hit['history_frames'] = self.review_progress.get(cell,(0,))[0]

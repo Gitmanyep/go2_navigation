@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 import numpy as np
 
-from native.deskewed import repeated_hit
+from native.deskewed import repeated_hit, retain_hit
 from native.obstacle_node import tracking_delay, take_cloud, StartReview, encode_plan, refresh_delay, direction_receipt, check_delay, remaining_ms, sweep_failure
 from native.footprint_sweep import refinement_tiers
 from native.obstacle_plan import (ObstaclePreview, StreamLease, _review_complete,
@@ -135,8 +135,9 @@ class ObservationPolicyTests(unittest.TestCase):
             self.assertFalse(_review_complete(*args))
 
     def test_review_and_priority_switches(self):
+        self.assertTrue(self.cfg['ground_refine_motion_priority'])
+        self.assertFalse(self.cfg['history_ground_review'])
         for key in ('history_ground_review','ground_refine_motion_priority'):
-            self.assertTrue(self.cfg[key])
             self.assertFalse(ObstaclePreview(dict(self.cfg,**{key:False})).s[key])
             with self.assertRaisesRegex(ValueError,key):
                 ObstaclePreview(dict(self.cfg,**{key:1}))
@@ -384,13 +385,29 @@ class RegisteredScanTests(unittest.TestCase):
         engine.scan.reject('invalid_deskewed_cloud')
         self.assertEqual(check(1.)['reason'],'deskewed_timeout')
 
-    def test_clearance_needs_recent_support_after_last_hazard(self):
+    def test_live_disallows_history_even_if_config_is_stale(self):
+        from control.plan_link import live_settings
+        stale = dict(self.cfg,history_ground_review=True)
+        with self.assertRaises(ValueError):
+            live_settings(stale)
+        self.assertFalse(ObstaclePreview(stale).s['history_ground_review'])
+
+    def test_hit_expiry_requires_progress(self):
+        self.assertTrue(retain_hit(.30,False,True))
+        self.assertFalse(retain_hit(.31,False,True))
+        self.assertTrue(retain_hit(1.,True,True))
+        self.assertFalse(retain_hit(1.01,True,True))
+        for confirmed in (True,False):
+            self.assertTrue(retain_hit(3.,confirmed,False))
+
+    def test_ground_votes_require_distinct_scans_and_break_on_gap(self):
         scan=self.engine.scan
-        scan.clock.last=10.3
-        scan.support[1]=[10.,10.1,10.2]
-        self.assertTrue(scan.confirms(1,9.9))
-        self.assertFalse(scan.confirms(1,10.))
-        scan.clock.last=11.
-        self.assertFalse(scan.confirms(1,9.9))
+        cell=(41,13)
+        self.assertFalse(scan._observe_ground(cell,10.))
+        self.assertFalse(scan._observe_ground(cell,10.))
+        self.assertFalse(scan._observe_ground(cell,10.1))
+        self.assertFalse(scan._observe_ground(cell,13.05))
+        self.assertTrue(scan._observe_ground(cell,13.1))
         scan.reject('deskewed_timeout')
-        self.assertFalse(scan.confirms(1,9.9))
+        self.assertFalse(scan.support)
+        self.assertFalse(scan._observe_ground(cell,13.2))

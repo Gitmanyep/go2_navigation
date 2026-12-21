@@ -532,7 +532,8 @@ def main():
                 if stamp:last_used_stamp=stamp
                 timing['deskewed_left_ms']=remaining_ms(engine.scan.clock.deadline,sent)
                 for field in ('deskewed_stamp','deskewed_skew_ms','deskewed_obstacle_cells',
-                              'deskewed_only_cells','voxel_veto_cells'):
+                              'deskewed_only_cells','confirmed_scan_cells','structure_unknown_cells',
+                              'awaiting_ground_cells','scan_unknown_cells'):
                     timing[field]=snap.get(field)
             timing.update(stages)
             if map_ms is not None:
@@ -540,7 +541,7 @@ def main():
                               centre_recovered=engine.ground_fit.get('centre_recovered',0),
                               planes_reused=engine.ground_fit.get('planes_reused',0))
             timing.update(transient_scan_cells=snap.get('transient_scan_cells'),
-                          start_zone_history_cells=snap.get('start_zone_history_cells'),
+                          start_zone_unknown_cells=snap.get('start_zone_unknown_cells'),
                           unresolved_cells=snap.get('unresolved_cells'),
                           sweep_ms=snap['sweep'].get('compute_ms'))
             if reported_rolls!=snap['roll_count']:
@@ -633,8 +634,12 @@ def main():
                 label.text+='\nSTART IN CLEARANCE | ROUTE ONLY | ZERO VELOCITY'
                 label.color.g=.55
             if snap['ground_coverage_ratio'] is not None:
-                label.text+='\nGround %.1f%% | Low %d | Unresolved %d'%(
-                    100*snap['ground_coverage_ratio'],snap['low_return_cells'],snap['unresolved_cells'])
+                label.text+='\nGround %.1f%%'%(100*snap['ground_coverage_ratio'])
+                if engine.scan:
+                    label.text+=' | Mixed %d | Await ground %d'%(
+                        snap['structure_unknown_cells'],snap['awaiting_ground_cells'])
+                else:
+                    label.text+=' | Low %d | Unresolved %d'%(snap['low_return_cells'],snap['unresolved_cells'])
                 label.text+=' | '+snap['ground_fit']['state']
                 fit=snap['ground_fit']
                 if 'refined_cells' in fit:
@@ -646,9 +651,9 @@ def main():
                 if settings.get('history_ground_review'):
                     label.text+=' | Review %d | Cleared %d'%(snap['history_reviewing'],snap['history_cleared_total'])
             if 'deskewed_obstacle_cells' in snap:
-                label.text+='\nScan %d | Scan only %d | Voxel only %d | Skew %.0f ms'%(
-                    snap['deskewed_obstacle_cells'],snap['deskewed_only_cells'],
-                    snap['voxel_veto_cells'],snap['deskewed_skew_ms'])
+                label.text+='\nScan %d | Confirmed %d | Unknown %d | Skew %.0f ms'%(
+                    snap['deskewed_obstacle_cells'],snap['confirmed_scan_cells'],
+                    snap['scan_unknown_cells'],snap['deskewed_skew_ms'])
             if snap['planned_distance_m'] is not None:
                 label.text+=' | Path end %.2f m'%snap['planned_distance_m']
                 if 'min_distance_m' in snap.get('edt', {}):

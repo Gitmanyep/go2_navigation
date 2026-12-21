@@ -14,7 +14,7 @@ def live_settings(settings):
     if (settings.get('topics',{}).get('deskewed')!='/go2/native/cloud_deskewed'
             or settings['topics'].get('cloud')!='/go2/native/voxel_decoded'
             or settings.get('fixed_frame')!='odom' or not settings.get('use_latest_voxel_snapshot')
-            or not settings.get('history_ground_review')):
+            or settings.get('history_ground_review') is not False):
         raise ValueError('live_requires_registered_obstacles_and_voxel_ground')
     return dict(settings, candidate_max_speed_mps=min(MAX_FORWARD, settings['candidate_max_speed_mps']),
                 candidate_max_yaw_rps=min(MAX_YAW, settings['candidate_max_yaw_rps']),
