@@ -87,11 +87,11 @@ RViz 的 `9x9` 显示实际复核数与候选数。`Fit` 和 `P95` 为本次及�
 
 实机模式下先按数字键即可预览。按键有效、地面就绪且尚未按 A+B 时，用当前位姿临时计算起点范围。状态中的 `preview_start_xy` 只用于预览，速度保持为零。按 A+B 后用固定圆心和最新观测重新检查，路径可能变化。方向窗口失焦仍清除指令。
 
-整个栅格必须位于圆内才享受未知地面例外。点云障碍、结构冲突、待重观测格和边界仍受检查。A+B 不清空地面证据和目标。可在 `obstacle_inputs.jsonl` 的 `start_zone` 事件核对按键时间、圆心与错误，在 `plan_timing.jsonl` 用 `requested_at` 对应 `handoff.log` 的松键请求。
+整个栅格必须位于圆内才享受未知地面例外。实际按下 A+B 后，如果仅剩三帧地面待复核，且当前体素提供连通地面，允许该格临时用于出发。点云命中、体素突起、低矮回波、缺高度基准的回波、安全间距和边界仍受检查。临时放行不累计复核帧，不把该格设为目标，也不延续到声明失效后。预览圆无此权限。`plan_timing.jsonl` 的 `start_zone_review_waived_cells` 记录本轮豁免格数。A+B 不清空地面证据和目标。可在 `obstacle_inputs.jsonl` 的 `start_zone` 事件核对按键时间、圆心与错误，在 `plan_timing.jsonl` 用 `requested_at` 对应 `handoff.log` 的松键请求。
 
-如果起点中心格落在橙色安全间距内，参考路径只能从格心位于当前机身内、与起点上下左右连通的橙色区域出发。离开这片区域后不能重新进入，鼠标目标和局部替代目标都不能选在例外格上。地图保留原来的橙色标记，实际障碍、结构冲突和待重观测格、测试区边界和声明范围外的未知格均不放行。若周围仍无出口，路径会保持为空。
+如果起点中心格落在橙色安全间距内，参考路径只能从格心位于当前机身内、与起点上下左右连通的橙色区域出发。离开这片区域后不能重新进入，鼠标目标和局部替代目标都不能选在例外格上。地图保留原来的橙色标记，实际障碍、结构冲突、未获豁免的待重观测格、测试区边界和声明范围外的未知格均不放行。若周围仍无出口，路径会保持为空。
 
-启用例外时，RViz 显示 `START IN CLEARANCE`。日志保留 `start_evidence=clearance`，并记录 `start_clearance_override=true` 和 `start_clearance_cells`。有路径时矩形扫掠仍检查原始证据，即使扫掠通过，最终 `candidate` 也保持为零。将 `start_assumed_safe` 设为 `false` 可关闭人工起点及间距例外。
+启用例外时，RViz 显示 `START IN CLEARANCE`。日志保留 `start_evidence=clearance`，并记录 `start_clearance_override=true` 和 `start_clearance_cells`。有路径时矩形扫掠仍检查原厂体素障碍和边界，即使扫掠通过，最终 `candidate` 也保持为零。将 `start_assumed_safe` 设为 `false` 可关闭人工起点及间距例外。
 
 ## A* 净空与通道居中
 
@@ -122,7 +122,7 @@ A* 选路阶段的默认附加代价合计最多为每步长度的 16%。同一�
 
 - 原地转向按候选角速度检查到前视点所需朝向，包括中间姿态。直行和边走边转按恒定线速度、角速度预测 `sweep_horizon_s` 秒，默认 0.8 秒。这个窗口没有经过实机停止距离标定。
 - 相邻采样角度最多 5°，机身最远点的位移上界最多半格。检查包含首尾姿态，并把半个采样间隔内的最大位移加到投影上，补偿采样间隙。超过 256 个区间时拒绝该候选。
-- 旋转矩形直接与原始格子做相交检查。对当前点云障碍额外计入体素尺寸和安全间距，不重复使用 A* 膨胀结果。机身扫过的地面必须有当前证据，人工起点例外只限本次检查开始时的原有区域，不能随预测机身移动或旋转。越界或碰到边界间距也会阻挡。
+- 旋转矩形只检查最新有效原厂体素快照中的障碍列和地图边界，保留体素尺寸与安全间距补偿。扫掠不读取点云短期记忆、未知地面、复核状态或 A* 膨胀格。A* 和弧线排序仍使用去畸变点云。扫掠通过不能证明机身下方有支撑，也可能漏掉仅点云发现的侧向障碍。原厂体素中的残留突起仍会阻挡扫掠。
 - 矩形模式沿 A* 折线从实测机身中心向前取 0.70 米，短路径取终点。Pure Pursuit 使用机身坐标系前视点的横向位移乘以 2，除以到前视点的直线距离平方，得到带符号曲率。速度同时受前进、转向和前视距离限制。
 - 每轮比较标准弧、左右曲率各偏移 1 和 2 每米的弧、同曲率降至 40% 的弧。只保留预测终点接近前视点的前进候选，结合前进量、路径偏差、曲率偏差和终点净空排序。前视点在侧后方时不向前冲。方向偏差超过 10° 时可将原地转向作为最后选项。
 - 按排序逐一完整扫掠，使用首条通过的原始速度组合。起点已重叠、检查异常、采样超限时停止选择。候选检查使用独立的规划时间预算，默认 55 毫秒，到期不再追加候选。没有通过项时速度归零，保留首个失败的扫掠结果。旧圆形配置只供预览。
@@ -130,15 +130,15 @@ A* 选路阶段的默认附加代价合计最多为每步长度的 16%。同一�
 
 RViz 的 **Turn sweep** 图层订阅 `/go2/obstacle_preview/sweep`。白框表示部分预测姿态，淡青色表示已检查的机身扫过区域，红球标记首次受阻的格子中心。红球可能位于机身外的安全间距内。无候选或输入失效时清除该图层。
 
-在 `obstacle_status.jsonl` 中查看 `sweep.state`、`sweep.mode`、`sweep.samples_checked`、`sweep.compute_ms` 和 `sweep.first_block`。阻挡原因包括 `obstacle`、`low_return`、`unresolved`、`unknown`、`outside`。时间 `sample_s` 是首个受阻采样相对起点的时间，包含保守补偿。若看到 `sweep_blocked`，可对比原始建议 `sweep.requested_candidate` 和最终 `candidate`。输入断流时应无扫掠残留且候选为零。
+在 `obstacle_status.jsonl` 中查看 `sweep.state`、`sweep.mode`、`sweep.samples_checked`、`sweep.compute_ms` 和 `sweep.first_block`。`sweep.obstacle_source=factory_voxel` 表示使用原厂体素障碍层。时间 `sample_s` 是首个受阻采样相对起点的时间，包含保守补偿。若看到 `sweep_blocked`，可对比原始建议 `sweep.requested_candidate` 和最终 `candidate`。输入断流时应无扫掠残留且候选为零。
 
 ### 排查接管后停车
 
 在 `handoff.log` 找到本次 `PLANNER` 的 `requested_at`，再到 `plan_timing.jsonl` 查看同一次请求、接管之后、`StopMove` 之前的最后几轮 `permit` 和 `mono`。每轮受阻都记录 `sweep_failure`，即使下一轮已交还遥控器也能查到。首次失败、失败类型变化或换一次请求时，`obstacle_status.jsonl` 也立即保存完整状态，包含本轮地面复核统计。预览期间的阻挡本身不能证明曾触发停车。
 
-- `sweep_failure.first_block.kind` 在双路模式记录 `obstacle`、`unknown` 或 `outside`。未知格有额外证据时，`unknown_reason` 区分 `mixed_voxel_structure`（原厂结构冲突）、`no_local_ground_reference`（缺少地面基准）和 `awaiting_ground_observation`（等待同格地面重观测）。`ground_scan_frames` 给出尚在累计的帧数。采样超限 `sample_limit` 没有阻挡格。
+- `sweep_failure.first_block.kind` 记录 `obstacle` 或 `outside`。回看旧版 `unknown` 阻断时，`unknown_reason` 区分 `mixed_voxel_structure`（原厂结构冲突）、`no_local_ground_reference`（缺少地面基准）和 `awaiting_ground_observation`（等待同格地面重观测）。`ground_scan_frames` 给出尚在累计的帧数。采样超限 `sample_limit` 没有阻挡格。
 - `cell_xy` 为阻挡格中心，`centre_xy` 为预测受阻时的机身中心，`robot_xy` 为本轮实际位姿的水平坐标。坐标系见 `frame`。从阻挡格中心到本轮机身中心、预测中心、固定起点圆心的水平距离分别为 `robot_distance_m`、`sample_distance_m`、`zone_distance_m`，单位米。这些距离不代表机身边缘净空。
-- `whole_cell_in_zone` 按整个栅格判断。圆未启用时该字段和圆心距离为 `null`。`declared` 是扫掠实际使用的起点例外标记。即使整格在圆内，障碍、待确认风险和边界仍可阻挡。RViz 显示当前阻挡类型、距当前机身中心的距离和 `Zone IN/OUT/OFF`，停车瞬间以日志为准。
+- `whole_cell_in_zone` 按整个栅格判断。圆未启用时该字段和圆心距离为 `null`。`declared` 仅记录规划层的起点声明，不能豁免扫掠中的原厂体素障碍或边界。RViz 显示当前阻挡类型、距当前机身中心的距离和 `Zone IN/OUT/OFF`，停车瞬间以日志为准。
 - `first_block.refinement` 给出阻挡格本身的复核状态。`no_return` 表示窗口内无回波，`not_candidate` 表示未进入复核，`budget_skipped` 表示预算不足，`rejected` 和 `accepted` 表示复核未通过或通过，`unavailable` 表示没有复核记录。拟合通过仍需检查锚点连通性和障碍证据。查看 `ground_observed` 核对该格最终是否有地面候选。历史风险格还记录 `history_reviewable` 和 `history_frames`。
 
 ### 9×9 复核拒绝原因
@@ -236,7 +236,7 @@ RViz 标签显示测试区内的地面候选覆盖率、混合体素格数、待
 
 ## 去畸变点云和体素联合规划
 
-实机入口同时要求 `/go2/native/voxel_decoded`、`/go2/native/cloud_deskewed` 和里程计。两路感知已注册到 odom，不再叠加外参或固定高度偏移。原厂体素中的突起和低矮回波只影响地面有效性。若两路不一致，保留未知，不独立生成红色障碍和橙色膨胀。去畸变点云按局部地面模型检测机身高度内的突起，可在两帧体素之间独立更新障碍。
+实机入口同时要求 `/go2/native/voxel_decoded`、`/go2/native/cloud_deskewed` 和里程计。两路感知已注册到 odom，不再叠加外参或固定高度偏移。在 A* 中，原厂体素中的突起和低矮回波影响地面有效性。若两路不一致，保留未知，不独立生成红色障碍和橙色膨胀。去畸变点云按局部地面模型检测机身高度内的突起，可在两帧体素之间独立更新障碍。
 
 去畸变点云的 `deskewed_timeout_s` 为 0.30 秒，从规划节点接收时起算，重复计算不续期，仍受源积压、里程计和体素配对检查限制。实机速度包同时受三路原始有效期约束。记忆时长不延长运动授权。
 
@@ -248,7 +248,7 @@ RViz 的 Scan 是所有近期障碍格，Confirmed 是其中有空间或时间�
 
 ### 临时点云命中与已确认风险
 
-单帧孤立突起立即参与膨胀、路径检查和动态矩形扫掠。没有其他证据时只保留上述临时阻断。临时阻断结束不产生地面证据。点云确认满足以下任一条件即可，不要求移动。
+去畸变点云中的单帧孤立突起立即参与膨胀、路径检查和弧线排序，不直接阻挡矩形扫掠。没有其他证据时只保留上述临时阻断。临时阻断结束不产生地面证据。点云确认满足以下任一条件即可，不要求移动。
 
 - 同帧三维距离 20 厘米以内有另一个不同坐标的障碍回波。地面回波和重复坐标不算。
 - 同一世界栅格在含当前帧的最近 5 帧有效配对点云中至少命中 3 帧，计入的命中距当前帧不超过 350 ms。空命中帧也占窗口，断流、失配或丢弃过期帧会中断累计。

@@ -1225,6 +1225,17 @@ class ObstaclePreview:
             self._reject_cloud(exc)
             return False
 
+    def _start_review_cells(self):
+        """A+B candidates before applying the whole-cell circle and clearance."""
+        if (not self.scan or not self.remote_start or self.zone_press is None
+                or self.zone_error is not None or self.start_zone_centre is None
+                or self.ground_fit['state'] != 'connected'):
+            return None
+        # Only the pending re-observation can be waived. Require a connected
+        # factory floor now, with no concurrent conflict from either stream.
+        return self.scan.unverified.intersection(self.ground).difference(
+            self.voxel_obstacles, self.low_returns, self.scan.unknown, self.scan.hits)
+
     def _project_evidence(self, shape, origin, res, radius):
         # Only the measured layers are reusable. A new cloud or area reset
         # clears the cache. A rolling grid may also move within one cloud.
@@ -1245,19 +1256,24 @@ class ObstaclePreview:
 
         ground = project(self.ground,self.ground_index) & inside
         obstacle = project(self.obstacles)
+        # Keep the latest factory snapshot separate from the route mask,
+        # which can contain only scan hits or accumulated preview evidence.
+        voxel_obstacles = (obstacle if self.obstacles is self.voxel_obstacles
+                           else project(self.voxel_obstacles))
         if self.scan:
-            # Structural conflicts and unobserved space are unknown, not
-            # orange inflated obstacles. Do not let the start mask erase them.
             structure = project(self.scan.unverified)
-            ground &= ~structure
+            pending = self._start_review_cells()
+            review = project(pending) if pending is not None else None
             empty = np.zeros_like(inside)
-            return xy, inside, ground, obstacle, empty, empty, set(), structure
+            return (xy, inside, ground & ~structure, obstacle, empty, empty, set(),
+                    structure, voxel_obstacles, review)
         low = project(self.low_returns)
         # Missing occupancy is not a clearing observation. Keep its clearance
         # until reset, but distinguish it from an obstacle in this snapshot.
         missing = self.hazard_stamps.keys() - self.obstacles - self.low_returns
         unresolved = project(missing)
-        layers = xy, inside, ground, obstacle, low, unresolved, missing, np.zeros_like(inside)
+        layers = (xy, inside, ground, obstacle, low, unresolved, missing,
+                  np.zeros_like(inside), voxel_obstacles, None)
         self._projection = key, layers
         return layers
 
@@ -1316,8 +1332,8 @@ class ObstaclePreview:
             self._review_history()
         out['history_cleared_total'] = self.history_cleared
         out['history_reviewing'] = len(self.review_progress)
-        xy, inside, ground, obstacle, low, unresolved, missing, structure = self._project_evidence(
-            grid.shape, origin, res, radius)
+        (xy, inside, ground, obstacle, low, unresolved, missing, structure,
+         voxel_obstacles, review) = self._project_evidence(grid.shape, origin, res, radius)
         uncertain = (low | unresolved) & ~obstacle
         occupied_or_outside = obstacle | uncertain | ~inside
         margin = self.s['robot_radius_m']+self.s['collision_margin_m']+(self.voxel_size+res)*math.sqrt(.5)
@@ -1373,6 +1389,12 @@ class ObstaclePreview:
         else:
             declared = clearance_start
         if self.scan:
+            if review is not None:
+                # Temporary departure permission only. Do not restore scan
+                # support, promote a goal, or clear the underlying evidence.
+                waived = review & declared & ~blocked
+                structure &= ~waived
+                out['start_zone_review_waived_cells'] = int(waived.sum())
             declared = declared & ~structure
             clearance_start &= ~structure
             grid[inside & structure] = -1
@@ -1493,8 +1515,7 @@ class ObstaclePreview:
                     def evaluate(v, w, error):
                         return check_sweep(
                             self.s, pos[:2], yaw, v, w, error, self.voxel_size,
-                            xy=xy, inside=inside, ground=ground, obstacle=obstacle,
-                            low=low, unresolved=unresolved, declared=declared)
+                            xy=xy, inside=inside, voxel_obstacles=voxel_obstacles)
                     sweep, visual, pursuit = select_arc(
                         self.s, path, pos[:2], yaw, xy[obstacle | uncertain], evaluate,
                         voxel_size=self.voxel_size)
@@ -1505,13 +1526,17 @@ class ObstaclePreview:
                     hit = sweep['first_block']
                     if hit is not None:
                         cell = tuple(np.floor(np.asarray(hit['cell_xy'])/res).astype(int))
+                        # Diagnostic only. An A+B declaration never masks a
+                        # swept voxel or a boundary violation.
+                        ix, iy = cell - np.rint(origin/res).astype(int)
+                        hit['declared'] = bool(hit['kind']!='outside' and declared[iy,ix])
+                        hit['voxel_hit'] = cell in self.voxel_obstacles
                         hit['refinement'] = refinement_status(self.fit_trace,cell)
                         if hit['refinement']=='rejected':
                             hit['refinement_detail'] = refinement_rejection(self.fit_trace,cell)
                         hit['ground_observed'] = cell in self.ground
                         if self.scan:
                             hit['deskewed_hit'] = cell in self.scan.hits
-                            hit['voxel_hit'] = cell in self.voxel_obstacles
                             if cell in self.scan.unverified:
                                 hit['unknown_reason'] = self.scan.unknown_reason(self,cell)
                                 hit['ground_scan_frames'] = len(self.scan.support.get(cell,()))

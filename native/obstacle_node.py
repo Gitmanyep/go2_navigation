@@ -33,6 +33,7 @@ def sweep_failure(snap):
     radius=snap['start_zone_radius_m']
     result=dict(frame=snap['frame'],robot_xy=robot,mode=sweep['mode'],
                 state=sweep['state'],requested_candidate=sweep['requested_candidate'],
+                obstacle_source=sweep.get('obstacle_source'),
                 start_zone_centre_xy=centre,start_zone_radius_m=radius,
                 start_zone_pressed_at=snap['start_zone_pressed_at'],first_block=None)
     hit=sweep['first_block']
@@ -554,6 +555,7 @@ def main():
                               planes_reused=engine.ground_fit.get('planes_reused',0))
             timing.update(transient_scan_cells=snap.get('transient_scan_cells'),
                           start_zone_unknown_cells=snap.get('start_zone_unknown_cells'),
+                          start_zone_review_waived_cells=snap.get('start_zone_review_waived_cells',0),
                           unresolved_cells=snap.get('unresolved_cells'),
                           sweep_ms=snap['sweep'].get('compute_ms'))
             if reported_rolls!=snap['roll_count']:

@@ -12,6 +12,28 @@ ROOT=Path(__file__).resolve().parents[1]
 
 class DeparturePolicyTests(unittest.TestCase):
     """Scalar rules and configuration only. No generated maps or clouds."""
+    def test_ab_review_only_while_declared(self):
+        # 20261221_215643, mono 1750.309: the same cell observed at
+        # 1746.171 was now awaiting_ground_observation with zero votes.
+        settings=json.loads((ROOT/'config/native_obstacle_plan.json').read_text())
+        e=ObstaclePreview(settings,remote_start=True)
+        centre=np.array([4.916236877441406, .9515847563743591])
+        cell=(51,9)
+        self.assertTrue(start_zone_contains(5.15-centre[0],.95-centre[1],
+                                           settings['grid_resolution_m'],e.start_zone_radius))
+        e.ground_fit['state']='connected'
+        e.ground.add(cell)
+        e.scan.unverified.add(cell)
+        self.assertIsNone(e._start_review_cells())
+        e.zone_press=1750.112041016
+        e.start_zone_centre=centre
+        self.assertEqual(e._start_review_cells(),{cell})
+        self.assertIn(cell,e.scan.unverified)
+        self.assertNotIn(cell,e.scan.support)
+        e.remote_start_zone(None)
+        self.assertIsNone(e._start_review_cells())
+        self.assertIn(cell,e.scan.unverified)
+
     def test_remote_start_uses_pre_press_position_once(self):
         # Pure rotation centres and unknown cell recorded on 20261215_182455.
         s=json.loads((ROOT/'config/native_obstacle_plan.json').read_text())

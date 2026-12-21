@@ -57,11 +57,11 @@ def refinement_tiers(settings, dx, dy, yaw, voxel_size):
 
 
 def check_sweep(settings, position, yaw, speed, rate, error, voxel_size, *,
-                xy, inside, ground, obstacle, low, unresolved, declared):
-    """Check the next candidate against raw evidence, never the inflated A* grid.
+                xy, inside, voxel_obstacles):
+    """Check the swept rectangle against factory obstacle columns and bounds.
 
-    Return a JSON summary and separate RViz geometry. The departure exception
-    is fixed in world cells and never suppresses hazards or the map boundary.
+    Ground support, scan evidence and start permissions belong to routing.
+    A clear result is not a test of ground under the whole swept footprint.
     """
     length = settings['robot_length_m'] / 2
     width = settings['robot_width_m'] / 2
@@ -70,7 +70,8 @@ def check_sweep(settings, position, yaw, speed, rate, error, voxel_size, *,
     margin = settings['collision_margin_m']
     duration, steps, pad = sweep_schedule(
         speed, rate, error, settings['sweep_horizon_s'], radius, res)
-    result = dict(state='blocked', mode='rotate' if speed == 0 else 'arc' if rate else 'straight',
+    result = dict(state='blocked', obstacle_source='factory_voxel',
+                  mode='rotate' if speed == 0 else 'arc' if rate else 'straight',
                   duration_s=duration, samples_checked=0, first_block=None,
                   requested_candidate=[speed, rate], sample_padding_m=pad)
     visual = dict(outlines=[], cells=[])
@@ -92,9 +93,7 @@ def check_sweep(settings, position, yaw, speed, rate, error, voxel_size, *,
     centres = origin + (np.column_stack((cols, rows)) + .5)*res
     idx = (rows.clip(0,h-1), cols.clip(0,w-1))
     outside = (rows<0) | (rows>=h) | (cols<0) | (cols>=w) | ~inside[idx]
-    unknown = ~(ground[idx] | declared[idx])
-    evidence = [('obstacle', obstacle[idx]), ('low_return', low[idx]),
-                ('unresolved', unresolved[idx])]
+    occupied = voxel_obstacles[idx] & ~outside
     swept = np.zeros(len(rows), dtype=bool)
     corners = np.array([[length,width], [length,-width], [-length,-width], [-length,width]])
     for i in range(steps+1):
@@ -108,18 +107,15 @@ def check_sweep(settings, position, yaw, speed, rate, error, voxel_size, *,
         swept |= body
         result['samples_checked'] = i+1
         visual['outlines'].append(corners @ np.array([[c,s],[-s,c]]) + centre)
-        checks = [(kind, hazards & mask & ~outside) for kind,mask in evidence]
-        checks.extend([('outside', border & outside), ('unknown', body & unknown & ~outside)])
+        checks = [('obstacle', hazards & occupied), ('outside', border & outside)]
         for kind, hits in checks:
             if hits.any():
                 nearby = np.flatnonzero(hits)
                 j = nearby[np.argmin(dx[nearby]**2 + dy[nearby]**2)]
-                # Use the exact grid centre used for the declaration mask.
                 # The virtual outer ring has no corresponding map cell.
                 cell = centres[j] if outside[j] else xy[rows[j], cols[j]]
                 result['first_block'] = dict(kind=kind, sample_s=t, yaw_rad=angle,
-                                             centre_xy=centre.tolist(), cell_xy=cell.tolist(),
-                                             declared=bool(not outside[j] and declared[rows[j],cols[j]]))
+                                             centre_xy=centre.tolist(), cell_xy=cell.tolist())
                 break
         if result['first_block'] is not None:
             break
