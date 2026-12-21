@@ -39,7 +39,7 @@ Native cloud: waiting for data 表示尚未收到点云，原厂端点存在并�
 
 ## 原生去畸变点云的零点修复
 
-`native/bridge.py` 在发布 `/go2/native/cloud_deskewed` 前，使用 `native/pointcloud.py` 剔除 XYZ 精确零向量和 NaN/Inf。有效点的完整记录（含强度等字段）、顺序、原始时间戳、坐标帧均保留；删除点后同步更新 width、height、row_step。兼容行尾填充、大小端和 XYZ float32/float64。原始 `/go2/native/cloud` 保持透传；原厂 DDS 发布器未改动。
+`native/runner.py` 单独启动并监管 `native/deskewed_bridge.py`，后者在发布 `/go2/native/cloud_deskewed` 前，使用 `native/pointcloud.py` 剔除 XYZ 精确零向量和 NaN/Inf。有效点的完整记录（含强度等字段）、顺序、原始时间戳、坐标帧均保留；删除点后同步更新 width、height、row_step。兼容行尾填充、大小端和 XYZ float32/float64。原始 `/go2/native/cloud` 保持透传；原厂 DDS 发布器未改动。
 
 按需订阅 `/go2/native/cloud_deskewed_unfiltered` 可取得清理前的同帧副本；无订阅者时不额外发布。`/go2/native/status` 的 `details.cloud_deskewed.cleanup` 与 `cloud_deskewed_cleanup_totals` 记录前后点数、字节数、剔除数量及清理耗时。地图入口的检查仍保留。
 

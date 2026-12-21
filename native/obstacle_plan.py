@@ -357,6 +357,11 @@ def settings_check(s):
     delta = s.setdefault('ground_huber_delta_m', .05)
     if type(delta) not in (int,float) or not 0 < delta <= .05:
         raise ValueError('invalid_setting:ground_huber_delta_m')
+    for key,default,maximum in (('ground_centre_residual_m',delta,.08),
+                                ('deskewed_timeout_s',.25,.30)):
+        value = s.setdefault(key,default)
+        if type(value) not in (float,int) or not 0 < value <= maximum:
+            raise ValueError('invalid_setting:'+key)
     limit = s.setdefault('ground_refine_max_cells', 256)
     if type(limit) is not int or not 1 <= limit <= 2048:
         raise ValueError('invalid_setting:ground_refine_max_cells')
@@ -685,7 +690,7 @@ class ObstaclePreview:
         self.latch_direction_goal = latch_direction_goal
         self.direction_target = None
         self.voxel_clock = StreamLease(timeout=self.s['input_timeout_s'])
-        self.scan = (Deskewed(self.s,StreamLease(.25))
+        self.scan = (Deskewed(self.s,StreamLease(self.s['deskewed_timeout_s']))
                      if self.s.get('topics',{}).get('deskewed') else None)
         self.pose_clock = StreamLease(timeout=self.s['pose_timeout_s'])
         self.pose = None

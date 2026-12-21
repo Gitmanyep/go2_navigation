@@ -359,6 +359,17 @@ class RegisteredScanTests(unittest.TestCase):
         self.cfg=json.loads((Path(__file__).resolve().parents[1]/'config/native_obstacle_plan.json').read_text())
         self.engine=ObstaclePreview(live_settings(self.cfg),remote_start=True)
 
+    def test_214205_centre_limit_and_scan_lease(self):
+        s=self.engine.s
+        self.assertEqual(s['ground_huber_delta_m'],.05)
+        self.assertEqual(s['ground_centre_residual_m'],.08)
+        self.assertLess(0.05535763800828209,s['ground_centre_residual_m'])
+        self.assertEqual(self.engine.scan.clock.timeout,.30)
+        for key,high in (('ground_centre_residual_m',.081),('deskewed_timeout_s',.301)):
+            for value in (False,0,-1,high,float('nan')):
+                with self.assertRaisesRegex(ValueError,key):
+                    ObstaclePreview(dict(s,**{key:value}))
+
     def test_live_requires_both_topics(self):
         from control.plan_link import live_settings
         del self.cfg['topics']['deskewed']
@@ -369,7 +380,7 @@ class RegisteredScanTests(unittest.TestCase):
         from control.plan_link import plan_packet
         engine=self.engine
         engine.voxel_clock.deadline=1.5
-        engine.pose_clock.deadline=1.3
+        engine.pose_clock.deadline=1.4
         snap=dict(reason='obstacle_only_path_preview',valid=True,start_clearance_override=False,
             ground_fit=dict(state='connected'),path=[None,None],planned_distance_m=1.,
             sweep=dict(state='clear',first_block=None,requested_candidate=[.1,0.]),candidate=[.1,0.])
@@ -379,9 +390,13 @@ class RegisteredScanTests(unittest.TestCase):
         engine.scan.clock.observe(10.,'odom',1.)
         self.assertEqual(check(1.)['reason'],'deskewed_timeout')
         snap['deskewed_stamp']=10.
-        self.assertEqual(check(1.)['deadline'],1.25)
+        self.assertEqual(check(1.)['deadline'],1.30)
         self.assertEqual(check(1.)['limit'],'deskewed')
-        self.assertEqual(check(1.26)['reason'],'deskewed_timeout')
+        self.assertEqual(check(1.26)['deadline'],1.30)
+        self.assertEqual(check(1.31)['reason'],'deskewed_timeout')
+        engine.pose_clock.deadline=1.24
+        self.assertEqual(check(1.)['deadline'],1.24)
+        self.assertEqual(check(1.)['limit'],'pose')
         engine.scan.reject('invalid_deskewed_cloud')
         self.assertEqual(check(1.)['reason'],'deskewed_timeout')
 

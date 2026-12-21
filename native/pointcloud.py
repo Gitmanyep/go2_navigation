@@ -6,6 +6,21 @@ are invalid observations here; all other fields and per-point padding survive.
 import numpy as np
 
 
+def ros_cloud(m):
+    """Preserve the source timestamp, point layout and all field bytes."""
+    import rospy
+    from sensor_msgs.msg import PointCloud2, PointField
+    from std_msgs.msg import Header
+    if m.width*m.height>1000000 or len(m.data)>32000000:
+        raise ValueError('oversized cloud')
+    h = m.header
+    return PointCloud2(header=Header(stamp=rospy.Time(h.stamp.sec,h.stamp.nanosec),frame_id=h.frame_id),
+                       height=m.height,width=m.width,is_bigendian=m.is_bigendian,
+                       point_step=m.point_step,row_step=m.row_step,data=bytes(m.data),is_dense=m.is_dense,
+                       fields=[PointField(name=f.name,offset=f.offset,datatype=f.datatype,count=f.count)
+                               for f in m.fields])
+
+
 def compact_registered_cloud(msg):
     width, height, step, row = msg.width, msg.height, msg.point_step, msg.row_step
     if any(type(v) is not int or v < 0 for v in (width, height, step, row)):

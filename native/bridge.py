@@ -8,7 +8,7 @@ import threading
 import time
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:sys.path.insert(0,str(ROOT))
-from native.pointcloud import compact_registered_cloud
+from native.pointcloud import ros_cloud
 
 def main():
     parser = argparse.ArgumentParser()
@@ -20,7 +20,7 @@ def main():
     sys.path.insert(0,str(ROOT/'vendor/unitree_sdk2_python'))
     sys.path.append(cfg['dds_runtime'])
     import rospy
-    from sensor_msgs.msg import PointCloud2,PointField
+    from sensor_msgs.msg import PointCloud2
     from nav_msgs.msg import Odometry
     from geometry_msgs.msg import PoseStamped,TransformStamped
     from std_msgs.msg import String,Header
@@ -44,7 +44,6 @@ def main():
     qos=Qos(Policy.Reliability.BestEffort,Policy.History.KeepLast(1))
     schema=[
         ('cloud','rt/utlidar/cloud',PointCloud2_,PointCloud2),
-        ('cloud_deskewed','rt/utlidar/cloud_deskewed',PointCloud2_,PointCloud2),
         ('height_cloud','rt/utlidar/height_map',PointCloud2_,PointCloud2),
         ('grid_cloud','rt/utlidar/grid_map',PointCloud2_,PointCloud2),
         ('slam_cloud','rt/uslam/cloud_map',PointCloud2_,PointCloud2),
@@ -82,7 +81,6 @@ def main():
                 listener=voxel_listener(k) if k in ('voxel_cloud','voxel_decoded') else None)
              for k,t,d,_ in schema}
     pubs={k:rospy.Publisher('/go2/native/'+k,r,queue_size=1) for k,_,_,r in schema}
-    raw_deskewed=rospy.Publisher('/go2/native/cloud_deskewed_unfiltered',PointCloud2,queue_size=1)
     status=rospy.Publisher('/go2/native/status',String,queue_size=1,latch=True)
     marker_pub=rospy.Publisher('/go2/native/status_text',Marker,queue_size=1)
     tf_pub=rospy.Publisher('/tf',TFMessage,queue_size=1)
@@ -96,14 +94,9 @@ def main():
         for k in ('x','y','z','w'):setattr(out.orientation,k,getattr(src.orientation,k))
     def convert(k,m):
         if isinstance(m,PointCloud2_):
-            if m.width*m.height>1000000 or len(m.data)>32000000:raise ValueError('oversized cloud')
-            out=PointCloud2(header=header(m.header),height=m.height,width=m.width,
-                is_bigendian=m.is_bigendian,point_step=m.point_step,row_step=m.row_step,
-                data=bytes(m.data),is_dense=m.is_dense)
-            out.fields=[PointField(name=f.name,offset=f.offset,datatype=f.datatype,count=f.count) for f in m.fields]
-            if k!='cloud_deskewed':
-                details[k]=dict(points=m.width*m.height,frame=m.header.frame_id,
-                                fields=[f.name for f in m.fields])
+            out=ros_cloud(m)
+            details[k]=dict(points=m.width*m.height,frame=m.header.frame_id,
+                            fields=[f.name for f in m.fields])
             return out
         if isinstance(m,PoseStamped_):
             out=PoseStamped(header=header(m.header));pose(out.pose,m.pose)
@@ -179,47 +172,12 @@ def main():
                 odom_stats=(count,received_at,info,failed,error)
             time.sleep(.015)
 
-    # Keep registered scans out of the serial voxel decode / visualisation
-    # loop. This reader owns all scan counters and publishes complete snapshots.
-    scan_reader=readers.pop('cloud_deskewed')
-    scan_stats=(0,None,None,0,None,{})
-    def scan_loop():
+    # Only low-rate health metrics cross from the independent scan node.
+    scan_stats={}
+    def scan_report(message):
         nonlocal scan_stats
-        count,received_at,info,failed,error,totals=scan_stats
-        totals=Counter(totals)
-        previous=None
-        with (args.output/'deskewed_samples.jsonl').open('w',buffering=1) as log:
-            while not rospy.is_shutdown():
-                for m in scan_reader.take(1):
-                    if isinstance(m,InvalidSample):continue
-                    now=time.monotonic()
-                    try:
-                        raw=convert('cloud_deskewed',m)
-                        stamp=raw.header.stamp.to_sec()
-                        before=time.monotonic()
-                        layout,cleanup=compact_registered_cloud(raw)
-                        out=PointCloud2(header=raw.header,fields=raw.fields,
-                                        is_bigendian=raw.is_bigendian,**layout)
-                        cleanup['processing_ms']=round((time.monotonic()-before)*1000,3)
-                        pubs['cloud_deskewed'].publish(out)
-                        published=time.monotonic()
-                        count+=1
-                        received_at=now
-                        for key,value in cleanup.items():
-                            if key!='processing_ms':totals[key]+=value
-                        info=dict(points=out.width*out.height,frame=m.header.frame_id,cleanup=cleanup)
-                        sample=dict(source_stamp=stamp,receive_monotonic_s=now,
-                                    publish_monotonic_s=published,points=info['points'],
-                                    source_gap_ms=round((stamp-previous)*1000,3) if previous else None)
-                        previous=stamp
-                        if raw_deskewed.get_num_connections():raw_deskewed.publish(raw)
-                    except (AttributeError,TypeError,ValueError,OverflowError) as exc:
-                        failed+=1
-                        error=str(exc)
-                        sample=dict(receive_monotonic_s=now,error=error)
-                    scan_stats=(count,received_at,info,failed,error,dict(totals))
-                    log.write(json.dumps(sample)+'\n')
-                time.sleep(.004)
+        scan_stats=json.loads(message.data)
+    scan_status=rospy.Subscriber('/go2/native/deskewed_status',String,scan_report,queue_size=1)
 
     if cfg['radar_on'] and not args.no_radar_on:
         switch=ChannelPublisher('rt/utlidar/switch',String_);switch.Init()
@@ -228,15 +186,13 @@ def main():
     voxel_samples=(args.output/'voxel_samples.jsonl').open('a',buffering=1) if args.voxel else None
     odometry=threading.Thread(target=odometry_loop,name='native-odom',daemon=True)
     odometry.start()
-    scan_thread=threading.Thread(target=scan_loop,name='native-deskewed',daemon=True)
-    scan_thread.start()
+    raw_samples=(args.output/'raw_samples.jsonl').open('w',buffering=1)
+    previous_raw=None
     next_report=time.monotonic()
     with (args.output/'status.jsonl').open('a',buffering=1) as log:
         while not rospy.is_shutdown():
             if not odometry.is_alive() and not rospy.is_shutdown():
                 raise RuntimeError('odometry_reader_exited')
-            if not scan_thread.is_alive() and not rospy.is_shutdown():
-                raise RuntimeError('deskewed_reader_exited')
             for k,reader in readers.items():
                 for m in reader.take(1):
                     if isinstance(m,InvalidSample):
@@ -244,7 +200,15 @@ def main():
                     try:
                         received_at=time.monotonic()
                         if k=='voxel_decoded':publish_voxel(m,received_at)
-                        else:pubs[k].publish(convert(k,m))
+                        else:
+                            message=convert(k,m)
+                            pubs[k].publish(message)
+                            if k=='cloud':
+                                stamp=message.header.stamp.to_sec()
+                                raw_samples.write(json.dumps(dict(source_stamp=stamp,receive_monotonic_s=received_at,
+                                    publish_monotonic_s=time.monotonic(),points=m.width*m.height,
+                                    source_gap_ms=round((stamp-previous_raw)*1000,3) if previous_raw is not None else None))+'\n')
+                                previous_raw=stamp
                         counts[k]+=1;received[k]=received_at
                     except (AttributeError,TypeError,ValueError,OverflowError) as exc:
                         errors[k]+=1;details[k+'_error']=str(exc)
@@ -254,14 +218,14 @@ def main():
                 visuals.offer(time.monotonic(),voxel_header.frame_id,voxel_header.stamp.to_sec(),voxel_resolution,None)
                 voxel_active=False
             if time.monotonic()>=next_report:
-                count,received_at,info,failed,error,cleanup_totals=scan_stats
-                if received_at is not None:
-                    counts['cloud_deskewed']=count
-                    received['cloud_deskewed']=received_at
-                    details['cloud_deskewed']=info
-                if failed:
-                    errors['cloud_deskewed']=failed
-                    details['cloud_deskewed_error']=error
+                scan=scan_stats
+                if scan.get('received_at') is not None:
+                    counts['cloud_deskewed']=scan['count']
+                    received['cloud_deskewed']=scan['received_at']
+                    details['cloud_deskewed']=scan['info']
+                if scan.get('failed'):
+                    errors['cloud_deskewed']=scan['failed']
+                    details['cloud_deskewed_error']=scan['error']
                 count,received_at,info,failed,error=odom_stats
                 if received_at is not None:
                     counts['odom'],received['odom'],details['odom']=count,received_at,info
@@ -271,7 +235,8 @@ def main():
                 ages={k:round(now-v,3) for k,v in received.items()}
                 report=dict(source=str(ROOT),sdk=str(ROOT/'vendor/unitree_sdk2_python'),
                     counts=dict(counts),receive_age_s=ages,details=details,errors=dict(errors),
-                    cloud_deskewed_cleanup_totals=dict(cleanup_totals),motion_commands_sent=0)
+                    cloud_deskewed_cleanup_totals=scan.get('cleanup',{}),motion_commands_sent=0,
+                    deskewed_dds=scan.get('dds'),deskewed_report_mono=scan.get('report_mono'))
                 if args.voxel:
                     report['voxel_display']=dict(valid=voxel_clock.valid(now),
                         worker_alive=visuals.process.is_alive(),queue_drops=visuals.drops,
@@ -295,10 +260,9 @@ def main():
                     marker.text+='\nApp voxels (height only): '+report['voxel_display']['reason']
                 marker_pub.publish(marker)
                 for k,age in ages.items():
-                    if age>1 and (k.endswith('cloud') or k=='cloud_deskewed'):
+                    if age>1 and k.endswith('cloud'):
                         out=PointCloud2();out.header.frame_id=details.get(k,{}).get('frame',cfg['fixed_frame'])
                         pubs[k].publish(out)
-                        if k=='cloud_deskewed' and raw_deskewed.get_num_connections():raw_deskewed.publish(out)
                 print(marker.text.replace('\n',' | '),flush=True)
                 next_report=now+1
             time.sleep(.015)

@@ -366,6 +366,8 @@ def main():
     previous_send=previous_deadline=None
     skipped_ready=0
     skipped_ms=0.
+    scan_trace=deque(maxlen=32)
+    deferred=deque(maxlen=8)
     last_scan_receive=None
     last_used_stamp=None
     tracking=TrackingLog()
@@ -442,6 +444,8 @@ def main():
                 if item[2]>engine.reset_mono:
                     input_one(item)
                     last_scan_receive=item[2]
+                    scan_trace.append(dict(source_stamp=item[1].header.stamp.to_sec(),
+                                           received=item[2],processed=time.monotonic()))
             # The worker may have finished during scan decoding. Consume
             # at most one update per cycle before the expensive sweep.
             if map_ms is None and pending is not None and pending.done():
@@ -494,6 +498,8 @@ def main():
                 if packet['reason']=='ready' and pending is not None and pending.done():
                     skipped_ready+=1
                     skipped_ms+=1000*(computed-plan_start)
+                    deferred.append(dict(started=plan_start,computed=computed,deadline=packet['deadline'],
+                                         deskewed_stamp=snap.get('deskewed_stamp')))
                     continue
                 packet['requested_at']=requested_at
                 packet['dispatch']=time.monotonic()
@@ -522,6 +528,12 @@ def main():
                         direction_left_ms=remaining_ms(engine.direction[1],sent) if engine.direction is not None else None)
             if engine.scan:
                 stamp=snap.get('deskewed_stamp')
+                if scan_trace:
+                    timing['scan_trace']=list(scan_trace)
+                    scan_trace.clear()
+                if deferred:
+                    timing['deferred_ready']=list(deferred)
+                    deferred.clear()
                 timing.update(scan_received=last_scan_receive,scan_batch=len(scan_batch),
                     scan_drops=dropped.get('deskewed',0),skipped_ready=skipped_ready,
                     skipped_check_ms=round(skipped_ms,2),

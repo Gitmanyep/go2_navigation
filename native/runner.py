@@ -1,5 +1,5 @@
 """Start all native Go2 viewing processes from the current Git checkout."""
-import argparse,datetime,json,os,signal,subprocess,sys,time,xmlrpc.client
+import argparse,datetime,hashlib,json,os,signal,subprocess,sys,time,xmlrpc.client
 from pathlib import Path
 ROOT=Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:sys.path.insert(0,str(ROOT))
@@ -44,11 +44,14 @@ def main():
                 time.sleep(.2)
         bridge=spawn('bridge',[sys.executable,str(ROOT/'native/bridge.py'),'--output',str(run),
             *(['--voxel'] if args.voxel else []),*(['--no-radar-on'] if args.no_radar_on else [])])
+        scan=spawn('deskewed_bridge',[sys.executable,str(ROOT/'native/deskewed_bridge.py'),'--output',str(run)])
         rolling=spawn('rolling',[sys.executable,str(ROOT/'native/rolling_node.py'),'--output',str(run)]) if args.rolling else None
         view='native_voxel.rviz' if args.voxel else 'native_rolling.rviz' if args.rolling else 'native_lidar.rviz'
         if not args.no_rviz:spawn('rviz',['rviz','-d',str(ROOT/'config'/view)])
         revision=subprocess.run(['git','rev-parse','HEAD'],cwd=ROOT,capture_output=True,text=True).stdout.strip()
         (run/'metadata.json').write_text(json.dumps(dict(source=str(ROOT),commit=revision,sdk=str(ROOT/'vendor/unitree_sdk2_python'),
+            sha256={p:hashlib.sha256((ROOT/p).read_bytes()).hexdigest() for p in
+                    ('native/runner.py','native/bridge.py','native/deskewed_bridge.py','native/pointcloud.py')},
             settings=cfg,rolling_preview=args.rolling,voxel_preview=args.voxel,
             radar_on_requested=cfg['radar_on'] and not args.no_radar_on,
             commands=commands,motion_commands_sent=0),indent=2))
@@ -56,6 +59,7 @@ def main():
         start=time.monotonic()
         while not stop and (args.seconds is None or time.monotonic()-start<args.seconds):
             if bridge.poll() is not None:raise RuntimeError('Bridge exited. See '+str(run/'bridge.log'))
+            if scan.poll() is not None:raise RuntimeError('Deskewed bridge exited. See '+str(run/'deskewed_bridge.log'))
             if rolling is not None and rolling.poll() is not None:raise RuntimeError('Rolling map exited. See '+str(run/'rolling.log'))
             time.sleep(.2)
     except Exception:

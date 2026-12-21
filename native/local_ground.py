@@ -126,7 +126,7 @@ def _huber_weights(residual, delta):
     return delta / np.maximum(delta, np.abs(residual))
 
 
-def _wide_fit(base, rows, cols, res, gradient, delta, audit=None, voxel_size=0.):
+def _wide_fit(base, rows, cols, res, gradient, delta, centre_limit, audit=None):
     """9x9 Huber IRLS, excluding the query. Require independent local support."""
     v, u = np.mgrid[-4:5, -4:5].reshape(2,-1)
     padded = np.pad(base, 4, constant_values=np.nan)
@@ -154,18 +154,10 @@ def _wide_fit(base, rows, cols, res, gradient, delta, audit=None, voxel_size=0.)
     enough_inliers = count >= MIN_WIDE_INLIERS
     enough_fraction = 3*count >= 2*eligible
     slope_ok = slope <= gradient*res
-    centre_ok = centre_error <= residual_limit
-    # Cross-check marginal wide estimates against two independent local
-    # interpolations. Neither pair may bridge a missing return or a step.
-    pairs = z[:,[39,41,31,49]].reshape(-1,2,2)
-    local = pairs.mean(axis=2)
-    allowance = .25*min(delta,voxel_size)
-    recovered = (~centre_ok & (centre_error <= residual_limit+allowance)
-                 & (count>=72) & (core.sum(axis=1)==24)
-                 & (np.abs(local)<=residual_limit).all(axis=1)
-                 & (np.abs(local-c[:,None])<=2*allowance).all(axis=1)
-                 & (np.abs(pairs)<=residual_limit+allowance).all(axis=(1,2)))
-    centre_ok |= recovered
+    # The query is excluded from the fit. Its acceptance threshold does
+    # not widen the Huber weights or the neighbouring inlier set.
+    centre_ok = centre_error <= centre_limit
+    recovered = centre_ok & (centre_error > residual_limit)
     valid = ok & spread & enough_inliers & enough_fraction & slope_ok & centre_ok
     if audit is not None:
         # Reuse the actual comparisons, including the exact integer ratio.
@@ -173,7 +165,7 @@ def _wide_fit(base, rows, cols, res, gradient, delta, audit=None, voxel_size=0.)
         core_count = geometry[-1][0]
         audit.update(recovered=recovered, rows=rows, cols=cols, geometry=geometry, eligible=eligible,
                      inliers=count, slope=slope, res=res, gradient=gradient,
-                     centre_error=centre_error, residual_limit=residual_limit,
+                     centre_error=centre_error, residual_limit=centre_limit, inlier_limit=residual_limit,
                      failures=dict(
                          wide_neighbours=eligible < MIN_FIT_CELLS,
                          wide_spread=~ok & (eligible >= MIN_FIT_CELLS),
@@ -192,6 +184,7 @@ def _surface(base, xy, centre, settings, voxel_size, info, focus=None, trace=Non
     if not settings.get('ground_multiscale', False):
         return height, gx, gy, None
     delta = min(settings['ground_huber_delta_m'], settings['ground_tolerance_m'])
+    centre_limit = min(settings.get('ground_centre_residual_m',delta),settings['ground_tolerance_m'])
     observed = np.isfinite(base)
     local = np.isfinite(height)
     suspect = ~local | (np.abs(base-height) > .75*noise)
@@ -216,6 +209,7 @@ def _surface(base, xy, centre, settings, voxel_size, info, focus=None, trace=Non
         codes[suspect] = 2
         trace['codes'] = codes
     info.update(small_fit_cells=int(local.sum()), refine_candidates=len(rows), huber_delta_m=delta,
+                centre_residual_limit_m=centre_limit,
                 refined_cells=min(len(rows),limit), refine_skipped=max(0,len(rows)-limit),
                 wide_fit_cells=0, recovered_cells=0)
     if focus is not None:
@@ -234,7 +228,7 @@ def _surface(base, xy, centre, settings, voxel_size, info, focus=None, trace=Non
         priority = np.argsort(np.linalg.norm(xy[rows,cols]-centre,axis=1), kind='stable')[:limit]
         rows, cols = rows[priority], cols[priority]
     audit = {} if trace is not None else None
-    h, dx, dy, ok = _wide_fit(base,rows,cols,res,gradient,delta,audit,voxel_size)
+    h, dx, dy, ok = _wide_fit(base,rows,cols,res,gradient,delta,centre_limit,audit)
     known = local[rows,cols]
     gap = np.abs(h-height[rows,cols])
     consistent = ~known | (gap <= noise)
@@ -396,6 +390,7 @@ def _rejection_metrics(audit, i):
                 max_slope_deg=round(math.degrees(math.atan(audit['gradient'])),12),
                 centre_residual_m=float(audit['centre_error'][i]),
                 residual_limit_m=float(audit['residual_limit']),
+                inlier_limit_m=float(audit.get('inlier_limit',audit['residual_limit'])),
                 scale_gap_m=gap if math.isfinite(gap) else None,
                 scale_gap_limit_m=float(audit['gap_limit']))
 

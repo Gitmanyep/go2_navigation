@@ -151,7 +151,7 @@ RViz 的 **Turn sweep** 图层订阅 `/go2/obstacle_preview/sweep`。白框表�
 | `wide_spread`、`core_spread` | 数量足够但空间分布不足。查看 `geometry_failures` 中初次拟合、两轮 Huber 加权和核心区检查各自的失败记录。行列式 `determinant` 必须严格大于 `must_exceed` |
 | `inlier_count`、`inlier_ratio` | 9×9 内点数和比例分别须达到 `min_inliers` 和 `min_inlier_ratio`。无入选邻格时比例为空 |
 | `slope` | `slope_deg` 超过 `max_slope_deg`，单位为度 |
-| `centre_residual` | 中心高度绝对偏差 `centre_residual_m` 超过 `residual_limit_m`。该上限也用于筛选内点，含数值容差 |
+| `centre_residual` | 中心高度绝对偏差 `centre_residual_m` 超过 `residual_limit_m`。中心上限单独配置为 0.08 米，邻格内点仍按 0.05 米加数值容差筛选，见 `inlier_limit_m` |
 | `scale_conflict` | 两尺度高度差 `scale_gap_m` 超过 `scale_gap_limit_m`。没有有效 5×5 高度时差值为空，跳过此项 |
 
 `plane_valid=false` 表示 9×9 平面求解缺少支撑，此时坡度和残差只反映计算过程，不能据此推断实际地形。`ground_fit.refine_rejections` 是本帧所有复核格按原因计数的汇总，同一格可以计入多项。判断停车原因时优先查看阻挡格本身。
@@ -238,11 +238,13 @@ RViz 标签显示测试区内的地面候选覆盖率、混合体素格数、待
 
 实机入口同时要求 `/go2/native/voxel_decoded`、`/go2/native/cloud_deskewed` 和里程计。两路感知已注册到 odom，不再叠加外参或固定高度偏移。原厂体素中的突起和低矮回波只影响地面有效性。若两路不一致，保留未知，不独立生成红色障碍和橙色膨胀。去畸变点云按局部地面模型检测机身高度内的突起，可在两帧体素之间独立更新障碍。
 
-点云有效期最多 250 ms，仍受源积压、里程计和体素配对检查限制。实机速度包同时受三路原始有效期约束。记忆时长不延长运动授权。
+去畸变点云的 `deskewed_timeout_s` 为 0.30 秒，从规划节点接收时起算，重复计算不续期，仍受源积压、里程计和体素配对检查限制。实机速度包同时受三路原始有效期约束。记忆时长不延长运动授权。
 
 RViz 的 Scan 是所有近期障碍格，Confirmed 是其中有空间或时间支持的格数。Mixed 表示原厂结构冲突且无点云障碍的格数，Await ground 表示等待地面重观测的格数，Unknown 是两者加缺基准回波后的去重数量。扫掠记录 deskewed_hit 和 voxel_hit。
 
-原厂桥使用独立线程读取去畸变点云。雷达日志目录中的 `deskewed_samples.jsonl` 记录源时间、DDS 取出后的单调时刻和 ROS 发布返回时刻。用源时间与规划记录对应，再比较同一主机的单调时钟。源时间差不能直接说明是雷达缺帧还是中间队列丢帧。
+`go2-native` 同时监管原厂桥和独立的去畸变接收进程。两路仍采用 BestEffort 和 KeepLast(1)。接收进程在 DDS 有数据时唤醒，每 15 ms 也会检查一次，保留原始消息时间。雷达目录的 `raw_samples.jsonl` 和 `deskewed_samples.jsonl` 分别记录原始与去畸变点云。对照各自的源时间间隔、取出间隔和 DDS 丢样计数，不能假设两路源时间戳相同。
+
+去畸变日志的 `notify_monotonic_s` 为取样前最近一次 DDS 就绪回调时间，可能合并或复用，不能当作网络到达时刻。`dds_source_ns` 是 DDS 写入端时间。`take_ms` 含反序列化，`receive_monotonic_s` 在取出后记录，`publish_monotonic_s` 在 ROS 发布返回后记录。用 `source_stamp` 对齐规划日志 `scan_trace`，其中 `received` 为回调时间，`processed` 为输入处理完毕时间。`deferred_ready` 记录因新地图完成而跳过的正向授权包。核对同机单调时刻，禁止与源时间戳直接相减。DDS 计数为零不能排除样本覆盖。
 
 ### 临时点云命中与已确认风险
 
@@ -255,7 +257,7 @@ RViz 的 Scan 是所有近期障碍格，Confirmed 是其中有空间或时间�
 
 已确认命中会使本窗口同格地面失效。最近 3 秒内同格收到三帧无冲突的严格地面回波才恢复地面有效性。每帧最多计一次，同格冲突或数据异常会打断累计。没有新观测时，该格可以一直是未知，直到重观测或离开窗口。即使地面回波充足，当前原厂结构仍有突起时也不能凭下方地面推断上方净空。障碍确认与地面恢复均无机身位移条件。
 
-9×9 拟合的中心残差最多额外核查四分之一体素与四分之一 Huber 阈值中的较小值。要求至少 72 个内点、近邻 24 个内点齐全，两个方向的对侧插值均满足原阈值且与拟合面一致。
+9×9 拟合的 `ground_centre_residual_m` 是中心残差硬上限，默认 8 厘米，不再叠加额外余量。`centre_recovered` 统计通过全部复核、中心残差超过邻格内点上限的格数。5×5 初筛、邻格拟合和结构冲突判据不变。
 
 ### 运动授权与诊断
 
