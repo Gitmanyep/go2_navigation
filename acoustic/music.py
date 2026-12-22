@@ -119,6 +119,8 @@ class BroadbandGevdMusic:
             1j * 2.0 * np.pi * self.band_freqs[:, None, None] * delays[None, :, :]
         )
         self._eye_band = np.eye(self.n_ch, dtype=np.complex128)[None, :, :]
+        self._normalized = None
+        self._whitener = None
 
     def score(self, doa_audio: np.ndarray,
               rn_inv_sqrt: np.ndarray | None = None
@@ -160,13 +162,13 @@ class BroadbandGevdMusic:
             return np.ones(len(self.azimuths), dtype=np.float64), level_db, 0
 
         Us = eigvecs[active, :, -self.n_sources:]  # (F_act, M, K)
-        if W is not None:
-            A_w = np.einsum("fij,fja->fia", W[active], self.steering[active])
-        else:
-            A_w = self.steering[active]
-
-        A_norm = np.linalg.norm(A_w, axis=1, keepdims=True) + EPS
-        A_hat = A_w / A_norm  # (F_act, M, A)
+        # Calibration replaces the whitener on each update, then freezes it.
+        # Reuse the normalized steering grid across overlapping DOA windows.
+        if self._normalized is None or self._whitener is not rn_inv_sqrt:
+            grid = self.steering if W is None else W @ self.steering
+            self._normalized = grid / (np.linalg.norm(grid, axis=1, keepdims=True) + EPS)
+            self._whitener = rn_inv_sqrt
+        A_hat = self._normalized[active]
 
         # MUSIC pseudo-spectrum: 1 / (1 - ||Us^H * a_hat||^2)
         proj = np.einsum("fmk,fma->fka", np.conj(Us), A_hat)

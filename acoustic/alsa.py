@@ -84,11 +84,12 @@ def capture(device, rate, hop):
     check(lib.snd_pcm_open(c.byref(pcm), device.encode(), 1, 0))
     try:
         code, name, width = pcm_format(lib, pcm)
-        check(lib.snd_pcm_set_params(pcm, code, 3, N_CHANNELS, rate, 0, 200000))
+        # Allow scheduling jitter without renewing the measured sample age.
+        check(lib.snd_pcm_set_params(pcm, code, 3, N_CHANNELS, rate, 0, 400000))
         print('ALSA', device, name, rate, N_CHANNELS, flush=True)
         data = np.empty((hop * factor, N_CHANNELS, width), dtype=np.uint8)
         # snd_pcm_set_params can set start_threshold to the entire buffer
-        # (3200 frames on TAMAGO). An 800-frame read won't trigger capture.
+        # (larger than one hop). An 800-frame read won't trigger capture.
         check(lib.snd_pcm_start(pcm))
         while True:
             count = check(lib.snd_pcm_readi(pcm, data.ctypes.data, len(data)))
