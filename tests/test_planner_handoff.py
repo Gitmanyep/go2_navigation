@@ -153,6 +153,169 @@ class HandoffTests(unittest.TestCase):
         data = dict(started=t, deadline=t+.25, reason=reason, twist=[.1, 0.],requested_at=requested_at)
         self.tx.send(json.dumps(data).encode())
 
+    def pause_packet(self,reason='route_pending',until=None):
+        data=dict(started=self.now,requested_at=1.3,reason=reason,
+                  pause_until=self.now+.25 if until is None else until)
+        self.tx.send(json.dumps(data).encode())
+
+    def start_then_pause(self,reason='route_pending'):
+        self.plan(self.now)
+        self.controller.step()
+        deadline=self.client.arm_deadline
+        self.now+=.05
+        self.pause_packet(reason)
+        self.controller.step()
+        self.assertEqual(self.controller.pause['deadline'],deadline)
+        self.assertEqual(self.client.arm_deadline,deadline)
+        self.assertTrue(self.client.api_owned)
+        self.avoid.Move.assert_called_with(0.,0.,0.)
+        return deadline
+
+    def checked_packet(self,tracking_started=None):
+        data=dict(started=self.now,requested_at=1.3,reason='ready',deadline=self.now+.25,
+                  tracking_started=self.now if tracking_started is None else tracking_started,
+                  twist=[.12,0.])
+        self.tx.send(json.dumps(data).encode())
+
+    def test_pause_zero_then_fresh_plan_without_rearming(self):
+        deadline=self.start_then_pause()
+        self.controller.report()
+        state=json.loads(self.tx.recv(4096))
+        self.assertEqual((state['owner'],state['phase']),('PLANNER','PAUSED'))
+        self.now+=.04
+        self.checked_packet()
+        self.controller.step()
+        self.controller.report()
+        state=json.loads(self.tx.recv(4096))
+        self.assertEqual(state['phase'],'TRACKING')
+        self.assertEqual(state['resume']['deadline'],deadline)
+        self.assertIsNone(self.controller.pause)
+        self.avoid.Move.assert_called_with(.12,0.,0.)
+        self.avoid.UseRemoteCommandFromApi.assert_called_once_with(True)
+        self.sport.StopMove.assert_not_called()
+
+    def test_pause_cannot_extend_or_revive_original_lease(self):
+        deadline=self.start_then_pause('planning_timeout')
+        self.now+=.06
+        self.pause_packet()
+        self.controller.step()
+        self.assertEqual(self.controller.pause['deadline'],deadline)
+        self.assertEqual(self.client.arm_deadline,deadline)
+        self.avoid.Move.assert_called_with(0.,0.,0.)
+        self.now=deadline
+        self.checked_packet()
+        self.controller.step()
+        self.assertFalse(self.client.api_owned)
+        self.assertFalse(self.controller.gate.tracking_requested)
+        self.assertEqual(self.controller.stop_detail['reason'],'pause_expired')
+        self.assertNotIn(call(.12,0.,0.),self.avoid.Move.call_args_list)
+
+    def test_pause_tighter_sensor_deadline_is_latched(self):
+        self.start_then_pause('deskewed_time_mismatch')
+        self.now+=.01
+        self.pause_packet(until=self.now+.03)
+        self.controller.step()
+        self.now+=.035
+        self.checked_packet()
+        self.controller.step()
+        self.assertFalse(self.client.armed)
+        self.assertEqual(self.controller.stop_detail['reason'],'pause_expired')
+
+    def test_pause_rejects_pre_zero_packet_and_cached_steering(self):
+        self.plan(self.now)
+        self.controller.step()
+        self.now+=.03
+        self.pause_packet()
+        self.now+=.005
+        self.checked_packet()
+        self.now+=.01
+        self.controller.step()
+        self.assertIsNotNone(self.controller.pause)
+        self.now+=.01
+        self.checked_packet(tracking_started=self.now-.02)
+        self.controller.step()
+        self.assertIsNotNone(self.controller.pause)
+        self.assertNotIn(call(.12,0.,0.),self.avoid.Move.call_args_list)
+
+    def test_pause_remote_veto_latched_before_fresh_plan(self):
+        self.start_then_pause()
+        self.now+=.01
+        self.controller.observe(lowstate(1,Y))
+        self.controller.observe(lowstate(2,0))
+        self.checked_packet()
+        self.controller.step()
+        self.assertFalse(self.client.api_owned)
+        self.assertFalse(self.controller.gate.tracking_requested)
+        self.assertNotIn(call(.12,0.,0.),self.avoid.Move.call_args_list)
+
+    def test_pause_sweep_veto_still_latched(self):
+        self.start_then_pause()
+        self.now+=.01
+        self.plan(self.now,'sweep_blocked')
+        self.now+=.01
+        self.checked_packet()
+        self.controller.step()
+        self.assertFalse(self.client.api_owned)
+        self.assertEqual(self.controller.stop_detail['reason'],'sweep_blocked')
+
+    def test_pause_direction_clear_cancels(self):
+        self.start_then_pause()
+        self.now+=.01
+        self.plan(self.now,'waiting_for_goal')
+        self.controller.step()
+        self.assertFalse(self.client.api_owned)
+        self.assertIsNone(self.controller.pause)
+
+    def test_pause_sensor_loss_cancels(self):
+        self.start_then_pause()
+        self.now+=.01
+        self.plan(self.now,'deskewed_timeout')
+        self.controller.step()
+        self.assertFalse(self.client.api_owned)
+        self.assertIsNone(self.controller.pause)
+
+    def test_unmarked_pending_packet_does_not_preserve_ownership(self):
+        self.plan(self.now)
+        self.controller.step()
+        self.now+=.01
+        self.plan(self.now,'route_pending')
+        self.controller.step()
+        self.assertFalse(self.client.api_owned)
+        self.assertIsNone(self.controller.pause)
+
+    def test_zero_rpc_crossing_original_deadline_cannot_resume(self):
+        self.plan(self.now)
+        self.controller.step()
+        self.now+=.02
+        def late_zero(*args):
+            self.now=self.client.arm_deadline+.001
+            return 0
+        self.avoid.Move.side_effect=late_zero
+        self.pause_packet()
+        self.controller.step()
+        self.assertEqual(self.controller.stop_detail['reason'],'pause_expired')
+        self.assertFalse(self.controller.gate.tracking_requested)
+        self.assertFalse(self.client.api_owned)
+
+    def test_pause_other_request_never_resumes(self):
+        self.start_then_pause()
+        self.now+=.01
+        self.plan(self.now,requested_at=1.29)
+        self.controller.step()
+        self.assertFalse(self.client.api_owned)
+        self.assertEqual(self.controller.stop_detail['reason'],'plan_request_mismatch')
+
+    def test_pause_zero_failure_releases(self):
+        self.plan(self.now)
+        self.controller.step()
+        self.now+=.01
+        self.avoid.Move.side_effect=[-1,0]
+        self.pause_packet()
+        self.controller.step()
+        self.assertFalse(self.client.api_owned)
+        self.sport.StopMove.assert_called_once()
+        self.assertEqual(self.controller.stop_detail['reason'],'pause_zero_failed')
+
     def test_wait_wakes_on_planner_and_remote_without_consuming_plans(self):
         reader, writer = socket.socketpair()
         with reader, writer:

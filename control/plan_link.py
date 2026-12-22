@@ -5,6 +5,11 @@ MAX_FORWARD = .50
 MAX_YAW = .80
 MAX_AGE = .30
 
+# These are transient computation or pairing gaps, never a sensor timeout,
+# explicit no-route verdict, collision, cleared goal or operator veto.
+PAIR_WAIT = frozenset(('deskewed_time_mismatch','voxel_odometry_time_mismatch'))
+PAUSE_REASONS = PAIR_WAIT | {'route_pending','planning_timeout'}
+
 
 def live_settings(settings):
     # Apply the limits BEFORE checking the swept footprint, never reshape a
@@ -30,6 +35,20 @@ def plan_packet(engine, snap, started, input_error):
         return dict(packet, reason=input_error)
     if snap.get('preview_start_xy') is not None:
         return dict(packet, reason='preview_waiting_for_ab')
+    if reason in PAUSE_REASONS:
+        # A pause carries no twist or renewable deadline. The receiver also
+        # requires an existing, unexpired authorization for the same gesture.
+        if (engine.direction is None or engine.scan is None or engine.zone_press is None
+                or snap.get('start_clearance_override') or snap['sweep']['state']!='not_checked'
+                or (reason not in PAIR_WAIT and (not snap['valid']
+                    or snap['ground_fit']['state']!='connected'
+                    or snap.get('start_evidence') not in ('assumed_start','ground_candidate')))):
+            return packet
+        until = min(started+MAX_AGE,engine.direction[1],engine.pose_clock.deadline,
+                    engine.voxel_clock.deadline,engine.scan.clock.deadline)
+        if started < until:
+            packet['pause_until'] = until
+        return packet
     if not snap['valid'] or reason != 'obstacle_only_path_preview':
         return packet
     sweep = snap['sweep']
@@ -49,7 +68,8 @@ def plan_packet(engine, snap, started, input_error):
         limits['direction'] = engine.direction[1]
     # Prefer the sensor name when its deadline coincides with the plan cap.
     source = min(limits,key=lambda k:(limits[k], k == 'plan'))
-    return dict(packet, reason='ready', deadline=limits[source], limit=source, twist=snap['candidate'])
+    return dict(packet, reason='ready', deadline=limits[source], limit=source, twist=snap['candidate'],
+                tracking_started=snap.get('tracking_started',started))
 
 
 def checked_twist(packet, now):

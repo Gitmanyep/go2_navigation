@@ -12,7 +12,7 @@ import time
 
 from factory_backend import ModeUnconfirmed
 from manual_panel import real_client
-from plan_link import checked_twist
+from plan_link import checked_twist, MAX_AGE, PAUSE_REASONS
 from remote_handoff_preview import REMOTE_TOPIC, RemoteHandoff
 
 
@@ -75,6 +75,8 @@ class Handoff:
         self.cancel_reason = None
         self.active_request = None
         self.active_limit = None
+        self.pause = None
+        self.resumed = None
 
     def observe(self, msg):
         # Never wait for an SDK RPC in the DDS callback. A short press remains
@@ -116,12 +118,41 @@ class Handoff:
             self.stop_detail['dispatch_to_read_ms'] = round((self.received_at-dispatch)*1000,3)
         if old_deadline is not None:
             self.stop_detail['active_left_ms'] = round((old_deadline-decision)*1000,3)
+        if self.pause is not None:
+            self.stop_detail['pause'] = self.pause
+        self.pause = self.resumed = None
         # A gesture during a blocking release cannot re-arm the next cycle.
         with self.lock:
             self.gate.cancel(reason)
         self.next_send = 0.
         self.active_request = None
         self.active_limit = None
+
+    def pause_motion(self, request):
+        """Stop now. Neither entering nor repeating a pause can renew motion."""
+        now = time.monotonic()
+        p = self.packet
+        until = p.get('pause_until')
+        if (not self.client.armed or not self.client.api_owned or request != self.active_request
+                or type(until) not in (int,float) or 'twist' in p or 'deadline' in p
+                or not request <= p['started'] <= now < until <= p['started']+MAX_AGE
+                or self.client.needs_release()):
+            self.cancel(p['reason'])
+            return
+        end = min(self.client.arm_deadline,until)
+        if self.pause is None:
+            if self.client.Move(0.,0.,0.) != 0:
+                self.cancel('pause_zero_failed')
+                return
+            ack = time.monotonic()
+            self.pause = dict(reason=p['reason'],since=now,zero_ack=ack,deadline=end)
+            self.next_send = ack+.05
+        else:
+            self.pause['deadline'] = min(self.pause['deadline'],end)
+        if self.request_time()!=request:
+            self.cancel(self.cancel_reason or 'request_changed')
+        elif time.monotonic() >= self.pause['deadline']:
+            self.cancel('pause_expired')
 
     def receive(self):
         # SOCK_SEQPACKET preserves boundaries. Never skip a stop between
@@ -142,6 +173,8 @@ class Handoff:
                 request = self.request_time()
                 if request is None or packet.get('requested_at') != request:
                     self.cancel(self.cancel_reason or 'plan_request_mismatch')
+                elif packet['reason'] in PAUSE_REASONS and self.active_request is not None:
+                    self.pause_motion(request)
                 elif checked_twist(packet, time.monotonic()) is None:
                     self.cancel(packet['reason'] if packet['reason'] != 'ready' else 'plan_expired')
             else:
@@ -193,6 +226,27 @@ class Handoff:
             if self.client.armed or self.client.api_owned:
                 self.cancel(self.cancel_reason or 'remote_timeout')
             return
+        if self.pause is not None:
+            pause = self.pause
+            now = time.monotonic()
+            if (not self.client.armed or not self.client.api_owned or self.active_request!=request
+                    or now >= pause['deadline'] or self.client.needs_release()):
+                self.cancel('pause_expired')
+                return
+            # Do not resume from a packet already queued during the zero RPC,
+            # or a re-sweep of a twist selected before the acknowledgement.
+            if (self.packet['reason']!='ready'
+                    or self.packet['started'] < pause['zero_ack']
+                    or not pause['zero_ack'] <= self.packet.get('tracking_started',-1) <= self.packet['started']):
+                if now >= self.next_send:
+                    if self.client.Move(0.,0.,0.)!=0:
+                        self.cancel('pause_zero_failed')
+                        return
+                    self.next_send = time.monotonic()+.05
+                return
+            # The common path below rechecks the remote, ownership, checked
+            # twist and old deadline before accepting the fresh lease.
+            self.next_send = 0.
         acquiring = not self.client.armed
         if acquiring:
             state = acquisition_state(self.packet, request, time.monotonic())
@@ -242,6 +296,9 @@ class Handoff:
             self.cancel('authorization_lost')
             self.stop_detail['cause'] = 'plan_invalid_or_expired' if twist is None else 'request_changed'
             return
+        if self.pause is not None and time.monotonic() >= self.pause['deadline']:
+            self.cancel('pause_expired')
+            return
         if self.client.arm_deadline != self.packet['deadline']:
             try:
                 self.client.renew_plan(self.packet['deadline'])
@@ -266,6 +323,10 @@ class Handoff:
                 return
         if self.client.Move(*twist) != 0:
             raise RuntimeError('planner_move_failed')
+        if self.pause is not None:
+            self.resumed = dict(self.pause,resume_started=self.packet['started'],
+                                paused_ms=round((now-self.pause['since'])*1000,2))
+            self.pause = None
         self.next_send = now + .05
 
     def report(self):
@@ -279,11 +340,19 @@ class Handoff:
         plan = self.packet.get('reason', 'waiting_for_plan')
         if plan == 'ready' and checked_twist(self.packet, time.monotonic()) is None:
             plan = 'plan_expired'
-        status = (state, reason, plan, pressed_at, requested_at)
-        if status != self.last_status or self.stop_detail is not None:
+        phase = ('PAUSED' if self.pause is not None else
+                 'TRACKING' if state=='PLANNER' else 'MANUAL')
+        status = (state, reason, plan, pressed_at, requested_at,phase)
+        if status != self.last_status or self.stop_detail is not None or self.resumed is not None:
             self.last_status = status
             record = dict(monotonic=time.monotonic(), owner=state, remote=reason,
                           plan=plan, pressed_at=pressed_at, requested_at=requested_at)
+            record['phase'] = phase
+            if self.pause is not None:
+                record['pause'] = self.pause
+            if self.resumed is not None:
+                record['resume'] = self.resumed
+                self.resumed = None
             self.link.send(json.dumps(record, allow_nan=False).encode('utf-8'))
             if self.stop_detail is not None:
                 record['stop'] = self.stop_detail
@@ -295,7 +364,8 @@ class Handoff:
         # watchdog tick for silence, shutdown, RPC cadence and lease expiry.
         timeout = .01
         if self.client.armed:
-            remaining = min(self.client.arm_deadline, self.next_send) - time.monotonic()
+            end = self.pause['deadline'] if self.pause is not None else self.client.arm_deadline
+            remaining = min(end, self.next_send) - time.monotonic()
             timeout = min(timeout, max(0., remaining))
         ready, _, _ = select.select([self.link, reader], [], [], timeout)
         if reader in ready:

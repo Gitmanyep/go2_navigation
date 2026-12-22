@@ -502,8 +502,11 @@ def main():
                     if not reply:
                         raise ConnectionError('handoff_disconnected')
                     state=json.loads(reply)
-                    control_status='LIVE | '+' | '.join(state[k] for k in ('owner','remote','plan'))
                     owner=state['owner']
+                    phase=state.get('phase',owner)
+                    control_status='LIVE | '+' | '.join((phase,state['remote'],state['plan']))
+                    if phase=='PAUSED':
+                        planner.dispatched=None
                     pressed_at=state['pressed_at']
                     requested_at=state['requested_at']
                     if requested_at is not None and not (
@@ -558,7 +561,10 @@ def main():
                 if packet['reason']=='ready':
                     planner.sent(snap)
                     planner.submit_refresh()
-                elif packet['reason']!='route_pending':
+                elif packet['reason']=='route_pending':
+                    # Keep the A* worker but discard the last nonzero twist.
+                    planner.dispatched=None
+                else:
                     planner.invalidate()
                 snap.update(handoff=control_status,plan_permit=packet['reason'],requested_at=requested_at)
             else:
@@ -618,6 +624,7 @@ def main():
             if link:
                 deadline=packet.get('deadline')
                 timing.update(permit=packet['reason'],requested_at=requested_at,
+                              pause_until=packet.get('pause_until'),
                               deadline_source=limiter,started=plan_start,
                               dispatch_ms=remaining_ms(sent,computed),
                               plan_left_ms=remaining_ms(deadline,sent) if deadline is not None else None,
