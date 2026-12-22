@@ -85,7 +85,7 @@ def corridor_report(data, sample):
             if not sample['inside'][b,a]:kind='outside'
             elif grid[b,a]==100:kind='obstacle'
             elif sample['low'][b,a]:kind='low_return'
-            elif sample['unresolved'][b,a]:kind='unresolved'
+            elif sample['structure'][b,a]:kind='structure_unknown'
             elif grid[b,a]==50:kind='clearance'
             else:kind='unknown'
             hit = dict(kind=kind,cell_xy=world((a,b)),cell=[a,b])

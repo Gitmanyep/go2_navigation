@@ -9,13 +9,12 @@ from dataclasses import dataclass
 import heapq
 import math
 import time
-import zlib
 import numpy as np
 from scipy.ndimage import distance_transform_edt, binary_dilation, label, maximum_filter
 from scipy.spatial.transform import Rotation
 from navigation.core import integrate_twist
 from control.plan_link import LOCAL_MAX_FORWARD, MAX_AGE
-from native.deskewed import Deskewed
+from native.deskewed import Deskewed, height_masks
 from native.pure_pursuit import select_arc
 from native.footprint_sweep import check_sweep, initial_body_overlap
 from native.local_ground import (estimate as estimate_ground, nearby_floor,
@@ -323,8 +322,8 @@ def route_hazard_kernel(settings, dx, dy, voxel_size):
     """
     half = (settings['grid_resolution_m'] + voxel_size) / 2
     radius = min(settings['robot_width_m'], settings['robot_length_m']) / 2
-    return np.hypot(np.maximum(abs(dx)-half, 0.), np.maximum(abs(dy)-half, 0.)) <= (
-        radius + settings['collision_margin_m'])
+    requested = (radius+settings['collision_margin_m'])*settings.get('route_inflation_scale',1.)
+    return np.hypot(np.maximum(abs(dx)-half, 0.), np.maximum(abs(dy)-half, 0.)) <= max(radius,requested)
 
 
 def start_zone_contains(dx, dy, resolution, radius):
@@ -342,7 +341,10 @@ def settings_check(s):
         value = s.setdefault(key,default)
         if type(value) not in (float,int) or not 0 <= value <= 2.:
             raise ValueError('invalid_setting:'+key)
-    for name in ('ground_refine_motion_priority','history_ground_review','rolling_direction_goal'):
+    scale = s.setdefault('route_inflation_scale',1.)
+    if type(scale) not in (int,float) or not 0 < scale <= 1:
+        raise ValueError('invalid_setting:route_inflation_scale')
+    for name in ('ground_refine_motion_priority','rolling_direction_goal'):
         if type(s.setdefault(name, False)) is not bool:
             raise ValueError('invalid_setting:'+name)
     if type(s.setdefault('auto_floor', False)) is not bool:
@@ -399,65 +401,6 @@ def settings_check(s):
     if s.get('floor_z_m') is not None and not math.isfinite(s['floor_z_m']):
         raise ValueError('invalid_fixed_floor')
     return s
-
-
-def _review_complete(count, elapsed, receipt_elapsed):
-    return count >= 5 and min(elapsed, receipt_elapsed) >= .5
-
-
-def _review_continues(previous, sample, timeout):
-    gap = min(.35, timeout)
-    return (0 < sample[0]-previous[0] <= gap and 0 < sample[1]-previous[1] <= gap
-            and sample[2]==previous[2] and sample[3]!=previous[3])
-
-
-def _clean_support(centre, neighbours):
-    # All four quadrants in the former hazard cell, plus measured support
-    # in each side neighbour. A single conflicting return sets bit 4.
-    return _support_problem(centre,neighbours) is None
-
-
-def _support_problem(centre, neighbours):
-    if centre >= 16:
-        return 'column_conflict'
-    if centre != 15:
-        return 'incomplete_quadrants'
-    if any(value >= 16 for value in neighbours):
-        return 'neighbour_conflict'
-    if len(neighbours)!=4 or any(value <= 0 for value in neighbours):
-        return 'neighbour_missing'
-    return None
-
-
-def _reclassified(required, observed, size):
-    """An unchanged floor below a disappeared elevated return is insufficient."""
-    return bool(required and required[0] == size and required[1]
-                and required[1].issubset(observed))
-
-
-def _column_returns(points, cells, resolution):
-    """Index exact occupied XYZ returns only for the sparse columns of interest."""
-    if not cells:
-        return {}
-    keys = np.asarray(list(cells), dtype=int)
-    lo, hi = keys.min(axis=0), keys.max(axis=0)
-    mask = np.zeros(tuple(hi-lo+1), dtype=bool)
-    mask[tuple((keys-lo).T)] = True
-    xy = np.floor(points[:,:2]/resolution).astype(int)
-    x,y = (xy-lo).T
-    valid = np.flatnonzero((x>=0)&(y>=0)&(x<mask.shape[0])&(y<mask.shape[1]))
-    found = {}
-    for i in valid[mask[x[valid],y[valid]]]:
-        found.setdefault(tuple(xy[i]),set()).add(tuple(points[i]))
-    return found
-
-
-def _cross_problem(coverage, x, y):
-    if not (0 < x < coverage.shape[1]-1 and 0 < y < coverage.shape[0]-1):
-        return 'coverage_edge'
-    return _support_problem(coverage[y,x], (coverage[y-1,x], coverage[y+1,x],
-                                          coverage[y,x-1], coverage[y,x+1]))
-
 
 
 @dataclass
@@ -520,10 +463,8 @@ class _CloudUpdate:
             dz = a[:,2] - self.floor_z
             supported = np.ones(len(a),bool)
             self.ground_fit = dict(model='fixed',state='fixed')
-        above = dz-half > self.s['robot_envelope_height_m']
-        collision = (dz+half >= self.s['floor_exclusion_m']) & ~above
-        ground = supported & (np.abs(dz) <= self.ground_band) & ~collision
-        low = (dz > self.ground_band) & ~collision & ~above
+        collision,ground,low,above = height_masks(dz,self.s,self.current_voxel_size)
+        ground &= supported
         self.out_of_envelope_points = int(above.sum())
 
         def cells(mask):
@@ -816,10 +757,6 @@ def _search_reference(*, key, mono, stamp, settings, origin, xy, pos, target, gr
 class ObstaclePreview:
     def __init__(self, settings, *, latch_direction_goal=False, remote_start=False):
         self.s = settings_check(dict(settings))
-        # The older voxel-only preview has no motion link. Do not run its
-        # historical review or its coverage calculations on the fused path.
-        if self.s.get('topics',{}).get('deskewed'):
-            self.s['history_ground_review'] = False
         self.latch_direction_goal = latch_direction_goal
         self.direction_target = None
         self.direction_command = None
@@ -854,20 +791,15 @@ class ObstaclePreview:
         self.reset_mono = -math.inf
         self.roll_count = 0
         self.last_roll_stamp = None
-        self.history_cleared = 0
         self._reset_evidence()
 
-    def _reset_evidence(self, mono=None, *, keep_hazards=False):
-        if keep_hazards:
-            self._retire_voxels(set())
+    def _reset_evidence(self, mono=None):
         self.generation += 1
         self.roll_since = None
         self.fit_trace = {}
-        self._break_review()
         self.voxel_obstacles = set()
         if self.scan:
             self.scan.reset()
-        self.recheck = None
         if mono is not None:
             self.reset_mono = max(self.reset_mono, mono)
         self._projection = None
@@ -878,162 +810,11 @@ class ObstaclePreview:
         self.ground_fit = dict(model=self.s['ground_model'],state='waiting_for_voxels')
         self.obstacles = set()
         self.low_returns = set()
-        # Bounded by the declared area. Timestamps refer to snapshots, not
-        # physical measurements. Only an actual hazard updates its entry.
-        if not keep_hazards:
-            self.hazard_stamps = {}
-            self.reviewable = set()
-            self.mixed_columns = {}
-            self.voxel_size = self.s['voxel_size_m']
-            self.current_voxel_size = self.voxel_size
-            self.voxel_size_verified = False
+        self.voxel_size = self.s['voxel_size_m']
+        self.current_voxel_size = self.voxel_size
+        self.voxel_size_verified = False
         self.received_points = self.ground_points = self.out_of_envelope_points = 0
         self.voxel_clock.invalidate()
-
-    def _break_review(self):
-        if self.scan:
-            self.scan.break_sequence()
-        self.review_progress = {}
-        self.review_block = {}
-        self.review_interruption = 'missing_review_evidence'
-        self.review_sample = self.previous_review = None
-
-    def _retire_voxels(self, current):
-        if self.scan:
-            return
-        # Only legacy voxel-only previews retain missing voxel occupancy.
-        for c in (self.voxel_obstacles | self.low_returns) - current:
-            self.hazard_stamps[c] = self.source_stamp
-        for c in current & self.hazard_stamps.keys():
-            del self.hazard_stamps[c]
-            self.review_progress.pop(c,None)
-
-    def _prepare_review(self, points, stamp, mono, hazards, size):
-        coverage = self.fit_trace.get('coverage')
-        self.reviewable.difference_update(hazards)
-        if (size is None or not self.voxel_size_verified or
-                self.current_voxel_size > self.s['grid_resolution_m']*.5+1e-6):
-            self._break_review()
-            return
-        ox,oy = self.fit_trace.get('origin',(0,0))
-        # Keep the existing clean-cross policy for newly exposed ground.
-        # Mixed columns also enter review, but need positive evidence at
-        # every formerly hazardous XYZ, not just the floor underneath.
-        mixed = {cell for cell in hazards if coverage is None or cell in self.mixed_columns
-                 or (int(coverage[cell[1]-oy,cell[0]-ox]) & 15) == 15}
-        if mixed:
-            _, _, collision, low, _, _ = self.display_returns
-            returns = _column_returns(points[collision | low], mixed, self.s['grid_resolution_m'])
-            for cell in mixed:
-                old_size, old = self.mixed_columns.get(cell,(size,set()))
-                required = old | returns.get(cell,set())
-                # Bound retained evidence. Overflow or a resolution change
-                # requires a new map, never silently discard a hazard.
-                self.mixed_columns[cell] = ((size,required) if old_size==size
-                                            and 0 < len(required)<=64 else (None,set()))
-        self.reviewable.update(hazards)
-        if coverage is None:
-            self._break_review()
-            return
-        if self.review_sample is not None:
-            self._break_review()  # an intervening cloud was never validated
-        if self.reviewable and self.hazard_stamps:
-            self.review_sample = (stamp, mono, self.current_voxel_size,
-                                  zlib.crc32(np.ascontiguousarray(points)))
-        else:
-            self._break_review()
-
-    def _review_history(self):
-        # Called only after snapshot() verifies the pose and cloud leases.
-        # Several planner checks can share a single source observation.
-        if self.review_sample is None:
-            return
-        stamp, mono, _, _ = self.review_sample
-        previous = self.previous_review
-        self.previous_review, self.review_sample = self.review_sample, None
-        self.review_block = {}
-        self.review_interruption = None
-        if previous is not None and not _review_continues(previous,self.previous_review,self.s['input_timeout_s']):
-            self.review_progress.clear()
-            if previous[3] == self.previous_review[3]:
-                self.review_interruption = 'repeated_cloud'
-                return
-        coverage = self.fit_trace['coverage']
-        ox,oy = self.fit_trace['origin']
-        progress = {}
-        cleared = []
-        candidates = self.reviewable.intersection(self.ground) - self.obstacles - self.low_returns
-        supported = set()
-        for cell in candidates:
-            x,y = cell[0]-ox,cell[1]-oy
-            problem = _cross_problem(coverage,x,y)
-            if problem:
-                self.review_block[cell] = problem
-            elif self.recheck and self.recheck[0]==cell and mono <= self.recheck[1]:
-                self.review_block[cell] = 'waiting_for_new_cloud'
-            else:
-                supported.add(cell)
-        # Index the old XYZ positions only for cells passing the cheaper
-        # centre and neighbour checks in this very observation.
-        mixed = supported.intersection(self.mixed_columns)
-        observed = {}
-        if mixed:
-            points, ground, _, _, inside, _ = self.display_returns
-            observed = _column_returns(points[ground & inside], mixed, self.s['grid_resolution_m'])
-        for cell in supported:
-            if cell in self.mixed_columns and not _reclassified(
-                    self.mixed_columns[cell],observed.get(cell,set()),self.current_voxel_size):
-                self.review_block[cell] = 'previous_xyz_not_reclassified'
-                continue
-            count, start, received = self.review_progress.get(cell, (0,stamp,mono))
-            progress[cell] = count+1, start, received
-            if _review_complete(count+1,stamp-start,mono-received):
-                cleared.append(cell)
-        self.review_progress = progress
-        self._clear_reviewed(cleared)
-
-    def _clear_reviewed(self, cleared):
-        for cell in cleared:
-            self.review_progress.pop(cell,None)
-            self.review_block.pop(cell,None)
-            del self.hazard_stamps[cell]
-            self.reviewable.remove(cell)
-            self.mixed_columns.pop(cell,None)
-        self.history_cleared += len(cleared)
-        if cleared:
-            self._projection = None
-        self.ground_fit.update(history_reviewing=len(self.review_progress),history_cleared=len(cleared),
-                               history_cleared_total=self.history_cleared)
-        if cleared:
-            self.ground_fit['cleared_indices'] = [[int(x),int(y)] for x,y in cleared]
-
-    def history_reason(self, cell):
-        if cell in self.obstacles:
-            return 'obstacle'
-        if cell in self.low_returns:
-            return 'low_return'
-        if cell not in self.reviewable:
-            return 'missing_review_evidence'
-        if self.review_interruption:
-            return self.review_interruption
-        if cell not in self.ground:
-            return 'ground_missing'
-        if cell in self.review_block:
-            return self.review_block[cell]
-        if cell in self.review_progress:
-            return 'collecting_frames'
-        return 'waiting_for_new_cloud'
-
-    def restart_review(self, cell, now):
-        """Discard only accumulated approvals. Never delete a hazard."""
-        if (cell not in self.reviewable or cell in self.obstacles or cell in self.low_returns
-                or self.zone_press is not None or self.direction is not None or self.goal is not None
-                or not self.voxel_clock.valid(now) or not self.pose_clock.valid(now)):
-            return False
-        self.recheck = (cell,now)
-        self.review_progress.pop(cell,None)
-        self.review_block[cell] = 'waiting_for_new_cloud'
-        return True
 
     def remote_start_zone(self, pressed_at):
         """One fixed odom centre per A+B chord. Never use a post-press pose."""
@@ -1193,7 +974,7 @@ class ObstaclePreview:
             return
         if jump and self.s['ground_model']=='local':
             self.ground_anchor = None
-        self._reset_evidence(mono, keep_hazards=self.start_zone_centre is not None)
+        self._reset_evidence(mono)
         if not follow:
             self.restart_required=True
             raise ValueError('pose_jump_restart_required')
@@ -1207,31 +988,11 @@ class ObstaclePreview:
             return None
         return self.pose['position']
 
-    def _commit_roll(self, target, anchor, reach, stamp, hazards=None):
+    def _commit_roll(self, target, anchor, stamp):
         if self.ground_fit['state'] != 'connected':
             # Never retire old evidence on a failed map roll.
             raise ValueError('rolling_ground_'+self.ground_fit['state'])
-        if hazards is not None:
-            self._retire_voxels(hazards)
-        centre = target[:2]
-        # World cell keys do not shift. Include the peripheral collision band
-        # and half a cell diagonal, so only fully departed cells are evicted.
-        res = self.s['grid_resolution_m']
-        limit = reach + res*math.sqrt(.5)
-        cx, cy = centre
-        self.hazard_stamps = {
-            cell: stamp for cell, stamp in self.hazard_stamps.items()
-            if math.hypot((cell[0]+.5)*res-cx, (cell[1]+.5)*res-cy) <= limit}
-        self.obstacles.intersection_update(self.hazard_stamps)
-        retained = self.hazard_stamps.keys() | (hazards if hazards is not None else set())
-        self.reviewable.intersection_update(retained)
-        if self.scan:
-            for cell in list(self.scan.hits):
-                if math.hypot((cell[0]+.5)*res-cx,(cell[1]+.5)*res-cy)>limit:
-                    del self.scan.hits[cell]
-                    self.scan.confirmed.discard(cell)
-        self.mixed_columns = {k:v for k,v in self.mixed_columns.items() if k in retained}
-        self.area_centre = centre.copy()
+        self.area_centre = target[:2].copy()
         self.floor_pose = target.copy()
         self.ground_anchor = anchor
         self.roll_since = None
@@ -1247,7 +1008,6 @@ class ObstaclePreview:
                 raise ValueError('invalid_odometry')
             if not self.pose_clock.valid(mono):
                 self.floor_samples.clear()
-                self._break_review()
             self.pose_clock.observe(stamp, frame, mono)
             jump = self.pose is not None and np.linalg.norm(p-self.pose['position']) > 1.
             if self.start_zone_centre is not None and (
@@ -1266,7 +1026,6 @@ class ObstaclePreview:
             return True
         except ValueError as exc:
             self.start_zone_centre = None
-            self._break_review()
             self.pose_history.clear()
             self.floor_samples.clear()
             self.pose_clock.invalidate(str(exc)); self.last_error = str(exc)
@@ -1288,8 +1047,6 @@ class ObstaclePreview:
             if self.floor_samples and (not self.voxel_clock.valid(mono)
                                        or stamp-self.source_stamp > self.s['input_timeout_s']):
                 self.floor_samples.clear()
-            if not self.voxel_clock.valid(mono):
-                self._break_review()
             target = self._roll_target(stamp, mono)
             anchor = self.ground_anchor
             if (target is not None and self.next_anchor is not None and self.voxel_clock.valid(mono)
@@ -1313,7 +1070,7 @@ class ObstaclePreview:
                     self.floor_samples.clear()
                     self.voxel_clock.invalidate()
                 current_size = float(voxel_size)
-                if not verified and not (self.hazard_stamps or self.voxel_obstacles or self.low_returns):
+                if not verified and not (self.voxel_obstacles or self.low_returns):
                     retained_size = current_size
                     verified = True
                 else:
@@ -1342,7 +1099,6 @@ class ObstaclePreview:
 
     def _reject_cloud(self, exc):
         self.floor_samples.clear()
-        self._break_review()
         self.voxel_clock.invalidate()
         self.last_error = str(exc)
 
@@ -1355,11 +1111,8 @@ class ObstaclePreview:
                 raise ValueError('native_input_timeout')
             stamp = update.clock.last
             self.ground_fit = update.ground_fit
-            hazards = update.obstacles | update.low_returns
             if update.target is not None:
-                self._commit_roll(update.target, update.anchor, update.reach, stamp, hazards)
-            else:
-                self._retire_voxels(hazards)
+                self._commit_roll(update.target, update.anchor, stamp)
             if 'compute_ms' in self.ground_fit:
                 self.fit_samples.append(self.ground_fit['compute_ms'])
                 self.ground_fit['compute_p95_ms'] = float(np.quantile(self.fit_samples,.95))
@@ -1382,14 +1135,7 @@ class ObstaclePreview:
             self.ground_index = update.ground_index
             self.low_returns = update.low_returns
             self.voxel_obstacles = update.obstacles
-            if self.s['history_ground_review'] and self.s.get('use_latest_voxel_snapshot'):
-                self._prepare_review(a,stamp,update.mono,hazards,update.measured_size)
-            if self.scan:
-                self.obstacles = set(self.scan.hits)
-            elif self.s.get('use_latest_voxel_snapshot',False):
-                self.obstacles = update.obstacles
-            else:
-                self.obstacles.update(update.obstacles)
+            self.obstacles = update.obstacles
             self.last_error = None
             return True
         except ValueError as exc:
@@ -1433,17 +1179,6 @@ class ObstaclePreview:
             [self.floor_z+self.voxel_size*.5+.04] for t in np.linspace(0,cfg['sweep_horizon_s'],9)]
         out['planned_distance_m'] = v*cfg['sweep_horizon_s']
 
-    def _start_review_cells(self):
-        """A+B candidates before applying the whole-cell circle and clearance."""
-        if (not self.scan or not self.remote_start or self.zone_press is None
-                or self.zone_error is not None or self.start_zone_centre is None
-                or self.ground_fit['state'] != 'connected'):
-            return None
-        # Only the pending re-observation can be waived. Require a connected
-        # factory floor now, with no concurrent conflict from either stream.
-        return self.scan.unverified.intersection(self.ground).difference(
-            self.voxel_obstacles, self.low_returns, self.scan.unknown, self.scan.hits)
-
     def _project_evidence(self, shape, origin, res, radius):
         # Only the measured layers are reusable. A new cloud or area reset
         # clears the cache. A rolling grid may also move within one cloud.
@@ -1464,24 +1199,12 @@ class ObstaclePreview:
 
         ground = project(self.ground,self.ground_index) & inside
         obstacle = project(self.obstacles)
-        # Keep the latest factory snapshot separate from the route mask,
-        # which can contain only scan hits or accumulated preview evidence.
-        voxel_obstacles = (obstacle if self.obstacles is self.voxel_obstacles
-                           else project(self.voxel_obstacles))
-        if self.scan:
-            structure = project(self.scan.unverified)
-            pending = self._start_review_cells()
-            review = project(pending) if pending is not None else None
-            empty = np.zeros_like(inside)
-            return (xy, inside, ground & ~structure, obstacle, empty, empty, set(),
-                    structure, voxel_obstacles, review)
+        voxel_obstacles = project(self.voxel_obstacles)
         low = project(self.low_returns)
-        # Missing occupancy is not a clearing observation. Keep its clearance
-        # until reset, but distinguish it from an obstacle in this snapshot.
-        missing = self.hazard_stamps.keys() - self.obstacles - self.low_returns
-        unresolved = project(missing)
-        layers = (xy, inside, ground, obstacle, low, unresolved, missing,
-                  np.zeros_like(inside), voxel_obstacles, None)
+        # Only contradictory factory columns can mark an observed floor
+        # purple. A positive live hit takes precedence as a red obstacle.
+        structure = ((voxel_obstacles & ground) | low) & ~obstacle
+        layers = (xy, inside, ground & ~structure, obstacle, low, structure, voxel_obstacles)
         self._projection = key, layers
         return layers
 
@@ -1526,7 +1249,6 @@ class ObstaclePreview:
         if self.restart_required or self.voxel_clock.restart_required or self.pose_clock.restart_required:
             out['reason'] = 'source_or_pose_jump_restart_required'; return out
         if not self.pose_clock.valid(mono) or not self.voxel_clock.valid(mono):
-            self._break_review()
             if self.floor_source == 'searching' and self.last_error in (
                     'auto_floor_confirming','auto_floor_no_support'):
                 self.floor_samples.clear()
@@ -1536,21 +1258,16 @@ class ObstaclePreview:
         if self.floor_z is None or self.area_centre is None:
             out['reason'] = self.last_error or 'click_floor_to_declare_flat_test_area'; return out
         if abs(self.source_stamp-self.pose['stamp']) > self.s['max_pair_skew_s']:
-            self._break_review()
             out['reason'] = 'voxel_odometry_time_mismatch'; return out
         if self.scan:
             error = self.scan.fuse(self,mono,out)
             if error:
-                self._break_review()
                 out['reason'] = error
                 return out
-        else:
-            self._review_history()
-        out['history_cleared_total'] = self.history_cleared
-        out['history_reviewing'] = len(self.review_progress)
-        (xy, inside, ground, obstacle, low, unresolved, missing, structure,
-         voxel_obstacles, review) = self._project_evidence(grid.shape, origin, res, radius)
-        uncertain = (low | unresolved) & ~obstacle
+        (xy, inside, ground, obstacle, low, structure,
+         voxel_obstacles) = self._project_evidence(grid.shape, origin, res, radius)
+        uncertain = structure
+        out['structure_unknown_cells'] = int((inside & structure).sum())
         occupied_or_outside = obstacle | uncertain | ~inside
         margin = self.s['robot_radius_m']+self.s['collision_margin_m']+(self.voxel_size+res)*math.sqrt(.5)
         if self.s.get('footprint_shape')=='rectangle':
@@ -1565,9 +1282,10 @@ class ObstaclePreview:
             # impose today's yaw on every future point along a turning route.
             boundary=(abs(bx)<=length)&(abs(by)<=width)
             kernel=route_hazard_kernel(self.s,kx*res,ky*res,self.voxel_size)
-            blocked=binary_dilation(obstacle | uncertain,structure=kernel)
+            blocked=binary_dilation(obstacle,structure=kernel)
             blocked |= binary_dilation(~inside,structure=boundary,border_value=1)
-            margin=min(self.s['robot_length_m'],self.s['robot_width_m'])/2+extra
+            body_radius=min(self.s['robot_length_m'],self.s['robot_width_m'])/2
+            margin=max(body_radius,(body_radius+self.s['collision_margin_m'])*self.s['route_inflation_scale'])+(res+self.voxel_size)/2
         else:
             clearance = distance_transform_edt(np.pad(~occupied_or_outside,1))[1:-1,1:-1]*res
             blocked = clearance <= margin
@@ -1607,29 +1325,19 @@ class ObstaclePreview:
             declared = initial_body_overlap(self.s,dx,dy,yaw)
         else:
             declared = clearance_start
-        if self.scan:
-            if review is not None:
-                # Temporary departure permission only. Do not restore scan
-                # support, promote a goal, or clear the underlying evidence.
-                waived = review & declared & ~blocked
-                structure &= ~waived
-                out['start_zone_review_waived_cells'] = int(waived.sum())
-            declared = declared & ~structure
-            clearance_start &= ~structure
-            grid[inside & structure] = -1
+        declared &= ~structure
+        clearance_start &= ~structure
+        grid[inside & structure] = -1
         assumed_start = declared & inside & ~ground & ~blocked
         grid[assumed_start] = 0
         area_cells = int(inside.sum())
         ground_cells = int(ground.sum())
         out.update(valid=True, reason='waiting_for_goal', grid=grid,
-                   assumed_start=assumed_start, uncertain=(uncertain | structure) & inside,
+                   assumed_start=assumed_start, uncertain=structure & inside,
                    ground_band_m=self.ground_band, ground_observed_cells=ground_cells, ground_fit=self.ground_fit,
                    ground_coverage_ratio=ground_cells/area_cells if area_cells else None,
                    ground_obstacle_overlap_cells=int((ground & obstacle).sum()),
-                   low_return_cells=int((inside & low).sum()), unresolved_cells=int((inside & unresolved).sum()),
-                   oldest_unresolved_snapshot_gap_s=(self.source_stamp-min(map(self.hazard_stamps.get,missing))
-                                                     if missing else None),
-                   assumed_start_cells=int(assumed_start.sum()), unknown_cells=int((inside & (grid==-1)).sum()),
+                   low_return_cells=int((inside & low).sum()),
                    assumed_usable_cells=int(np.sum(grid==0)), blocked_cells=int(np.sum(grid>=50)), observed_obstacle_cells=int(np.sum(grid==100)), inflated_cells=int(np.sum(grid==50)),
                    footprint_inflation_m=margin)
         target = self.goal
@@ -1676,7 +1384,6 @@ class ObstaclePreview:
             if obstacle[y,x]:return 'obstacle'
             if structure[y,x]:return 'structure_unknown'
             if low[y,x]:return 'low_return'
-            if unresolved[y,x]:return 'unresolved'
             if blocked[y,x]:return 'clearance'
             if assumed_start[y,x]:return 'assumed_start'
             return 'ground_candidate' if ground[y,x] else 'unknown'
@@ -1786,7 +1493,7 @@ class ObstaclePreview:
             self.corridor_sample = dict(start=tuple(map(int,start)), goal=tuple(map(int,goal)),
                 penalty=result['penalty'], departure=departure, selected=out['route_metrics'],
                 selection=out.get('goal_selection','desired'), requested_xy=target.tolist(),
-                low=low, unresolved=unresolved, inside=inside)
+                low=low, structure=structure, inside=inside)
         if route:
             path = [list(origin+(np.asarray(c)+.5)*res)+[self.floor_z+self.voxel_size*.5+.04] for c in route]
             out['path'] = path
@@ -1833,14 +1540,6 @@ class ObstaclePreview:
                         hit['ground_observed'] = cell in self.ground
                         if self.scan:
                             hit['deskewed_hit'] = cell in self.scan.hits
-                            if cell in self.scan.unverified:
-                                hit['unknown_reason'] = self.scan.unknown_reason(self,cell)
-                                hit['ground_scan_frames'] = len(self.scan.support.get(cell,()))
-                        if hit['kind']=='unresolved':
-                            hit['history_reviewable'] = cell in self.reviewable
-                            hit['history_frames'] = self.review_progress.get(cell,(0,))[0]
-                            hit['history_mixed'] = cell in self.mixed_columns
-                            hit['history_reason'] = self.history_reason(cell)
                     out.update(sweep=sweep, sweep_visual=visual)
                     if sweep['state']!='clear':
                         reason = 'sweep_'+sweep['state']

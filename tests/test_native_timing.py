@@ -7,12 +7,10 @@ from unittest.mock import patch
 
 import numpy as np
 
-from native.deskewed import repeated_hit, retain_hit
-from native.obstacle_node import tracking_delay, take_cloud, StartReview, encode_plan, refresh_delay, direction_receipt, check_delay, remaining_ms, sweep_failure
+from native.deskewed import height_masks
+from native.obstacle_node import tracking_delay, take_cloud, encode_plan, refresh_delay, direction_receipt, check_delay, remaining_ms, sweep_failure
 from native.footprint_sweep import refinement_tiers
-from native.obstacle_plan import (ObstaclePreview, StreamLease, _review_complete,
-                                  Reference, RoutePlanner, _support_problem,
-                                  _review_continues, _clean_support, _reclassified)
+from native.obstacle_plan import ObstaclePreview, StreamLease, Reference, RoutePlanner
 
 
 class ObservationPolicyTests(unittest.TestCase):
@@ -20,14 +18,12 @@ class ObservationPolicyTests(unittest.TestCase):
     def setUp(self):
         self.cfg=json.loads((Path(__file__).resolve().parents[1]/'config/native_obstacle_plan.json').read_text())
 
-    def test_isolated_returns_need_three_distinct_frames(self):
-        cell=(28,25)
-        # Open field, segments 024 frames 7 and 15 are not persistent.
-        t=1797845283.9461942
-        self.assertFalse(repeated_hit(cell,1797845284.4852335,[(t,{cell})]))
-        self.assertFalse(repeated_hit(cell,t,[(t-.2,{cell}),(t,{cell})]))
-        self.assertTrue(repeated_hit(cell,t,[(t-.2,{cell}),(t-.1,{cell})]))
-        self.assertFalse(repeated_hit(cell,t,[(t-.4,{cell}),(t-.1,{cell})]))
+    def test_common_height_limits(self):
+        for dz, expected in ((.174,False),(.176,True),(.774,True),(.776,False)):
+            collision,ground,low,above=height_masks(np.float64(dz),self.cfg,.05)
+            self.assertEqual(bool(collision),expected)
+            self.assertFalse(low)
+            self.assertFalse(ground and collision)
 
     def test_tracking_wakes_for_new_scan_or_short_lease(self):
         self.assertEqual(tracking_delay(2444.84,2444.85,.04,2444.88919,.021,True),0.)
@@ -57,19 +53,6 @@ class ObservationPolicyTests(unittest.TestCase):
                 (-.30668,.01942,-3.10463,0.,-.34730,0)):
             self.assertEqual(int(refinement_tiers(self.cfg,dx,dy,angle-t*w,.05)),tier)
 
-    def test_evidence_requires_all_quadrants_and_clean_neighbours(self):
-        self.assertTrue(_clean_support(15,(1,3,7,15)))
-        for partial in (0,1,7,11,13,14,16,31):
-            self.assertFalse(_clean_support(partial,(15,)*4))
-        for nearby in ((),(1,1,1),(1,0,1,1),(1,1,1,31)):
-            self.assertFalse(_clean_support(15,nearby))
-
-    def test_support_diagnostics_distinguish_conflict_from_missing(self):
-        self.assertEqual(_support_problem(31,(1,)*4),'column_conflict')
-        self.assertEqual(_support_problem(7,(1,)*4),'incomplete_quadrants')
-        self.assertEqual(_support_problem(15,(1,0,1,1)),'neighbour_missing')
-        self.assertEqual(_support_problem(15,(1,31,1,1)),'neighbour_conflict')
-
     def test_reference_lifetime_and_handoff_barrier(self):
         planner=RoutePlanner(None)
         key=(4,2233.,None,.05,planner.epoch)
@@ -83,64 +66,11 @@ class ObservationPolicyTests(unittest.TestCase):
         self.assertIsNone(planner.poll(key,2233.88))
         self.assertFalse(ref.matches((*key[:-1],planner.epoch),2233.88))
 
-    def test_restart_review_retains_recorded_hazard(self):
-        engine=ObstaclePreview(self.cfg,remote_start=True)
-        cell=(-39,-10)
-        engine.reviewable.add(cell)
-        engine.hazard_stamps[cell]=2233.
-        engine.review_progress[cell]=(1,2233.,2233.)
-        self.assertFalse(engine.restart_review(cell,2233.1))
-        with patch.object(StreamLease,'valid',return_value=True):
-            engine.zone_press=2233.
-            self.assertFalse(engine.restart_review(cell,2233.1))
-            engine.zone_press=None
-            self.assertTrue(engine.restart_review(cell,2233.1))
-            self.assertNotIn(cell,engine.review_progress)
-            self.assertIn(cell,engine.hazard_stamps)
-            engine.low_returns.add(cell)
-            self.assertFalse(engine.restart_review(cell,2233.2))
-
-    def test_recorded_review_is_bound_to_manual_cell_and_window(self):
-        from unittest.mock import Mock
-        watch=StartReview()
-        xy=[-3.85,-.95]
-        hit=dict(kind='unresolved',sample_s=0.,whole_cell_in_zone=True,cell_xy=xy)
-        snap=dict(valid=True,requested_at=1.,resolution=.1)
-        engine=ObstaclePreview(self.cfg,remote_start=True)
-        engine.hazard_stamps[(-39,-10)]=1.
-        engine.restart_review=Mock(return_value=True)
-        watch.update(engine,snap,dict(first_block=hit),1.,False,xy)
-        watch.update(engine,snap,None,2.,True,None)
-        engine.restart_review.assert_not_called()
-        watch.update(engine,snap,None,3.,True,xy)
-        engine.restart_review.assert_called_once_with((-39,-10),3.)
-        self.assertIsNone(watch.update(engine,snap,None,32.,True,xy))
-        self.assertEqual(engine.restart_review.call_count,1)
-
-    def test_review_requires_distinct_fresh_snapshots(self):
-        a=(1797342781.222332,1825.011967319,.05,1)
-        b=(1797342781.361665,1825.169470513,.05,2)
-        self.assertTrue(_review_continues(a,b,.5))
-        for field in range(4):
-            bad=list(b)
-            bad[field]=.1 if field==2 else a[field]
-            self.assertFalse(_review_continues(a,bad,.5))
-        self.assertFalse(_review_continues(b,a,.5))
-        self.assertFalse(_review_continues(a,b,.1))
-        self.assertFalse(_review_continues(a,(b[0]+.5,*b[1:]),1.))
-
-    def test_history_requires_measurements_and_both_clocks_without_motion(self):
-        self.assertTrue(_review_complete(5,.5,.5))
-        for args in ((1,30,30),(4,.6,.6),(5,.49,.6),(5,.6,.49)):
-            self.assertFalse(_review_complete(*args))
-
-    def test_review_and_priority_switches(self):
-        self.assertTrue(self.cfg['ground_refine_motion_priority'])
-        self.assertFalse(self.cfg['history_ground_review'])
-        for key in ('history_ground_review','ground_refine_motion_priority'):
-            self.assertFalse(ObstaclePreview(dict(self.cfg,**{key:False})).s[key])
-            with self.assertRaisesRegex(ValueError,key):
-                ObstaclePreview(dict(self.cfg,**{key:1}))
+    def test_inflation_scale(self):
+        self.assertEqual(self.cfg['route_inflation_scale'],.6)
+        for bad in (True,0,-.1,1.1,float('nan')):
+            with self.assertRaisesRegex(ValueError,'route_inflation_scale'):
+                ObstaclePreview(dict(self.cfg,route_inflation_scale=bad))
 
 
 class WindowTimingTests(unittest.TestCase):
@@ -197,13 +127,13 @@ class WindowTimingTests(unittest.TestCase):
         target=e._roll_target(self.stamp,self.received)
         self.assertIs(target,self.new)
         with self.assertRaisesRegex(ValueError,'rolling_ground_'):
-            e._commit_roll(target,None,5.5,self.stamp)
+            e._commit_roll(target,None,self.stamp)
         self.assertEqual(e.roll_count,0)
         np.testing.assert_array_equal(e.area_centre,self.old)
         e.voxel_clock.observe(self.stamp,'odom',self.received)
         e.ground_fit=dict(state='connected')
         anchor=np.array([-.35,1.55,-.0416666679084301])
-        e._commit_roll(target,anchor,5.5,self.stamp)
+        e._commit_roll(target,anchor,self.stamp)
         self.assertEqual(e.roll_count,1)
         self.assertIsNone(e.roll_since)
         self.assertEqual(e.last_roll_stamp,self.stamp)
@@ -293,14 +223,6 @@ class NavigationTimingTests(unittest.TestCase):
             self.assertEqual(refresh_delay(now,end,previous,.03513,urgent),0.)
         self.assertEqual(refresh_delay(now,end,end,.01,False),0.)
         self.assertEqual(refresh_delay(end,end,end,.03513,False),0.)
-
-    def test_mixed_history_requires_all_return_ids_at_same_resolution(self):
-        required=(.05,{'a','b'})
-        self.assertFalse(_reclassified(required,{'floor'},.05))
-        self.assertFalse(_reclassified(required,{'a'},.05))
-        self.assertFalse(_reclassified(required,{'a','b'},.1))
-        self.assertFalse(_reclassified((None,set()),set(),.05))
-        self.assertTrue(_reclassified(required,{'a','b'},.05))
 
     def test_queue_time_is_charged_once(self):
         # 201810 timing window. Age includes local waiting, even if the
@@ -405,24 +327,10 @@ class RegisteredScanTests(unittest.TestCase):
         stale = dict(self.cfg,history_ground_review=True)
         with self.assertRaises(ValueError):
             live_settings(stale)
-        self.assertFalse(ObstaclePreview(stale).s['history_ground_review'])
 
-    def test_hit_expiry_requires_progress(self):
-        self.assertTrue(retain_hit(.30,False,True))
-        self.assertFalse(retain_hit(.31,False,True))
-        self.assertTrue(retain_hit(1.,True,True))
-        self.assertFalse(retain_hit(1.01,True,True))
-        for confirmed in (True,False):
-            self.assertTrue(retain_hit(3.,confirmed,False))
-
-    def test_ground_votes_require_distinct_scans_and_break_on_gap(self):
+    def test_rejection_invalidates_latest_pair(self):
         scan=self.engine.scan
-        cell=(41,13)
-        self.assertFalse(scan._observe_ground(cell,10.))
-        self.assertFalse(scan._observe_ground(cell,10.))
-        self.assertFalse(scan._observe_ground(cell,10.1))
-        self.assertFalse(scan._observe_ground(cell,13.05))
-        self.assertTrue(scan._observe_ground(cell,13.1))
         scan.reject('deskewed_timeout')
-        self.assertFalse(scan.support)
-        self.assertFalse(scan._observe_ground(cell,13.2))
+        self.assertFalse(scan.clock.valid(13.2))
+        self.assertIsNone(scan.latest)
+        self.assertFalse(scan.hits)

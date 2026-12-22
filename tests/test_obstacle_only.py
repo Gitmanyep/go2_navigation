@@ -12,28 +12,6 @@ ROOT=Path(__file__).resolve().parents[1]
 
 class DeparturePolicyTests(unittest.TestCase):
     """Scalar rules and configuration only. No generated maps or clouds."""
-    def test_ab_review_only_while_declared(self):
-        # 20261221_215643, mono 1750.309: the same cell observed at
-        # 1746.171 was now awaiting_ground_observation with zero votes.
-        settings=json.loads((ROOT/'config/native_obstacle_plan.json').read_text())
-        e=ObstaclePreview(settings,remote_start=True)
-        centre=np.array([4.916236877441406, .9515847563743591])
-        cell=(51,9)
-        self.assertTrue(start_zone_contains(5.15-centre[0],.95-centre[1],
-                                           settings['grid_resolution_m'],e.start_zone_radius))
-        e.ground_fit['state']='connected'
-        e.ground.add(cell)
-        e.scan.unverified.add(cell)
-        self.assertIsNone(e._start_review_cells())
-        e.zone_press=1750.112041016
-        e.start_zone_centre=centre
-        self.assertEqual(e._start_review_cells(),{cell})
-        self.assertIn(cell,e.scan.unverified)
-        self.assertNotIn(cell,e.scan.support)
-        e.remote_start_zone(None)
-        self.assertIsNone(e._start_review_cells())
-        self.assertIn(cell,e.scan.unverified)
-
     def test_remote_start_uses_pre_press_position_once(self):
         # Pure rotation centres and unknown cell recorded on 20261215_182455.
         s=json.loads((ROOT/'config/native_obstacle_plan.json').read_text())
@@ -138,8 +116,8 @@ class DeparturePolicyTests(unittest.TestCase):
     def test_route_clearance_scalar_limits(self):
         from native.obstacle_plan import route_hazard_kernel
         s=json.loads((ROOT/'config/native_obstacle_plan.json').read_text())
-        # Along an axis: .18 half-width + .05 margin + .10 cell and voxel.
-        for dx,dy in ((.32,0.),(0.,-.32)):
+        # Inscribed body radius and the cell/voxel extent are hard lower bounds.
+        for dx,dy in ((.27,0.),(0.,-.27)):
             self.assertTrue(route_hazard_kernel(s,dx,dy,.1))
             self.assertFalse(route_hazard_kernel(s,dx*1.1,dy*1.1,.1))
             self.assertTrue(route_hazard_kernel(s,dx*1.1,dy*1.1,.2))
@@ -500,19 +478,18 @@ class ObstacleOnlyTests(unittest.TestCase):
         self.pose(1001.2,11.2);self.cloud(self.floor(),stamp=1001.2,mono=11.2)
         self.assertTrue(self.e.snapshot(11.2)['path'])
 
-    def test_absent_voxels_do_not_erase_obstacle_evidence(self):
+    def test_replaced_snapshot_has_no_obstacle_memory(self):
         self.ready(self.floor()+[[1.,0.,.4]]);count=len(self.e.obstacles)
         self.assertGreater(count,0)
         self.pose(1000.1,10.1);self.cloud(self.floor(),stamp=1000.1,mono=10.1)
-        self.assertEqual(len(self.e.obstacles),count)
-        self.assertGreater(max(abs(p[1]) for p in self.e.snapshot(10.1)['path']),.5)
+        self.assertFalse(self.e.obstacles)
 
     def test_new_floor_reset_requires_new_cloud_before_any_route(self):
         self.ready(self.floor()+[[1.,0.,.4]])
         self.e.set_floor(0.,'odom',mono=10.05);self.e.set_goal([2.5,0.],'odom')
         self.assertFalse(self.cloud(stamp=1000.01,mono=10.01))
         self.assertFalse(self.e.snapshot(10.)['valid'])
-        self.assertFalse(self.e.hazard_stamps)
+        self.assertFalse(self.e.voxel_obstacles)
         self.pose(1000.1,10.1);self.cloud(self.floor(),stamp=1000.1,mono=10.1)
         self.assertTrue(self.e.snapshot(10.1)['path'])
         self.assertEqual(self.e.snapshot(10.1)['obstacle_cells'],0)
@@ -618,14 +595,12 @@ class ObstacleOnlyTests(unittest.TestCase):
         self.pose(1000.1,10.1);self.cloud([[0,0,0],[1,0,0]],1000.1,10.1)
         self.assertEqual(len(self.e.obstacles),0)
         changed=self.e.snapshot(10.1)
-        self.assertEqual(changed['unresolved_cells'],2)
-        self.assertAlmostEqual(changed['oldest_unresolved_snapshot_gap_s'],.1)
         self.assertEqual(changed['ground_observed_cells'],2)
-        self.assertTrue(changed['uncertain'][start[1],start[0]])
-        self.assertEqual(changed['grid'][start[1],start[0]],-1)
+        self.assertFalse(changed['uncertain'][start[1],start[0]])
+        self.assertEqual(changed['grid'][start[1],start[0]],0)
         self.assertTrue(self.pose(1000.2,10.2,(.3,0,.3)))
         self.assertFalse(self.e.snapshot(10.2)['valid'])
-        self.assertFalse(self.e.hazard_stamps)
+        self.assertFalse(self.e.voxel_obstacles)
         self.assertFalse(self.e.ground)
 
     def test_rectangle_fits_corridor_and_rotates_with_body(self):

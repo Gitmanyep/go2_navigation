@@ -395,15 +395,6 @@ def _rejection_metrics(audit, i):
                 scale_gap_limit_m=float(audit['gap_limit']))
 
 
-def _ground_coverage(points, x, y, shape, res, reliable):
-    """Bits 0..3 mark measured quadrants. Bit 4 vetoes a mixed column."""
-    half = np.floor((points[:,:2]/res)*2).astype(np.int64) & 1
-    bits = 1 << (half[:,0]+2*half[:,1])
-    coverage = np.zeros(shape, np.uint8)
-    np.bitwise_or.at(coverage, (y,x), np.where(reliable,bits,16).astype(np.uint8))
-    return coverage
-
-
 def estimate(points, centre, anchor, settings, voxel_size, *, focus=None, trace=None):
     """Return per-return Z residuals, support flags and an observed re-anchor.
 
@@ -478,16 +469,6 @@ def estimate(points, centre, anchor, settings, voxel_size, *, focus=None, trace=
     supported = connected[y,x]
     # Keep a second return above a lower, supported one from lifting the floor.
     residual = points[:,2] - reference
-    if trace is not None and settings.get('history_ground_review') and settings.get('use_latest_voxel_snapshot'):
-        # Never use the broad ground tolerance or extrapolation to clear risk.
-        strict = min(.05, noise, band)
-        reliable = (supported & inside & (np.abs(residual) <= strict)
-                    & (points[:,2]-low[y,x] <= strict))
-        coverage = _ground_coverage(points,x,y,base.shape,res,reliable)
-        # A borderline estimate may guide navigation, never clear history.
-        if 'recovered_indices' in trace:
-            coverage[trace['recovered_indices']] |= 16
-        trace['coverage'] = coverage
     residual[supported] = np.maximum(residual[supported],
                                      points[supported,2]-low[y[supported],x[supported]])
     info.update(state='connected', min_z_m=float(height[connected].min()),

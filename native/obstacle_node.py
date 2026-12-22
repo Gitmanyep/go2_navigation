@@ -51,35 +51,6 @@ def sweep_failure(snap):
     return result
 
 
-class StartReview:
-    """Watch one world cell from a real, blocked A+B start for up to 30 s."""
-    def __init__(self):
-        self.watch = None
-
-    def update(self, engine, snap, failure, now, manual, request):
-        hit = failure and failure['first_block']
-        if (hit and hit['kind']=='unresolved' and hit['sample_s']==0
-                and hit['whole_cell_in_zone'] and snap.get('requested_at') is not None):
-            xy = hit['cell_xy']
-            cell = tuple(map(int,np.floor(np.asarray(xy)/snap['resolution'])))
-            self.watch = (engine.generation,cell,xy,now)
-        if not self.watch:
-            return None
-        generation,cell,xy,started = self.watch
-        if generation!=engine.generation or now-started>30:
-            self.watch = None
-            return None
-        if not snap['valid']:
-            return dict(cell_xy=xy,reason='invalid_observation')
-        if cell not in engine.hazard_stamps and cell not in engine.obstacles and cell not in engine.low_returns:
-            self.watch = None
-            return dict(cell_xy=xy,reason='review_ended')
-        restarted = bool(manual and request==xy and engine.restart_review(cell,now))
-        return dict(cell_xy=xy,reason=engine.history_reason(cell),restarted=restarted,
-                    frames=engine.review_progress.get(cell,(0,))[0],
-                    active=bool(engine.recheck and engine.recheck[0]==cell and engine.recheck[1]>=started))
-
-
 def direction_receipt(received, now, age, timeout):
     """ROS age already includes the time spent in the callback queue."""
     if not math.isfinite(age) or age < -.05 or age > timeout:
@@ -234,8 +205,6 @@ def main():
     engine=ObstaclePreview(settings, latch_direction_goal=link is not None, remote_start=link is not None)
     requested_at=None
     owner=phase=None
-    review=StartReview()
-    review_request=None
     rospy.init_node('go2_obstacle_only_path_preview')
     prefix='/go2/obstacle_preview/'
     pubs={k:rospy.Publisher(prefix+k,cls,queue_size=1) for k,cls in [
@@ -314,7 +283,7 @@ def main():
         map_ms=round(1000*(time.monotonic()-fit_start),2)
 
     def input_one(item):
-        nonlocal last_input_error,metadata,pending,fit_start,review_request
+        nonlocal last_input_error,metadata,pending,fit_start
         kind,m,mono=item
         error=command=vector=None
         try:
@@ -358,7 +327,6 @@ def main():
                 if type(seq) is not int or seq<=direction_seq.get(key,-1):raise ValueError('direction_replay')
                 if len(direction_seq)>100:raise ValueError('too_many_direction_sessions')
                 direction_seq[key]=seq
-                review_request = d.get('review_xy') if d.get('valid') is False else None
                 command = d.get('command_id')
                 vector = d['vector'] if d.get('valid') else [0,0,0]
                 if command is not None:
@@ -375,12 +343,10 @@ def main():
             error=last_input_error=kind+':'+str(exc)
             if kind=='deskewed':
                 engine.scan.reject(exc)
-                engine._break_review()
             if kind=='cloud':engine.voxel_clock.invalidate(last_input_error)
             if kind=='odom':engine.pose_clock.invalidate(last_input_error)
             if kind in ('cloud','odom'):
                 engine.floor_samples.clear()
-                engine._break_review()
             if kind=='goal' or (kind=='direction' and engine.direction is not None):
                 engine.goal=engine.direction=None
                 engine.direction_command=engine.direction_target=None
@@ -402,7 +368,6 @@ def main():
     previous_failure=None
     display_source = samples = None
     reported_rolls=0
-    reported_clears=0
     try:
         while not rospy.is_shutdown():
             with wake:
@@ -434,7 +399,6 @@ def main():
                 if pending is not None and not pending.done() and 'cloud' in batch:
                     latest['cloud']=batch.pop('cloud')
             last_input_error=None
-            review_request=None
             for k in ('odom','metadata'):
                 if k in batch:input_one(batch[k])
             for e in commands:
@@ -443,7 +407,7 @@ def main():
             stages={}
             if pending is not None and pending.done():
                 commit_pending()
-            # A newer frame may have arrived while committing history.
+            # A newer frame may have arrived while committing a snapshot.
             # Take the latest available observation, without queuing old fits.
             if pending is None and fitter:
                 batch.pop('metadata',None)  # already consumed
@@ -609,8 +573,8 @@ def main():
                 if stamp:last_used_stamp=stamp
                 timing['deskewed_left_ms']=remaining_ms(engine.scan.clock.deadline,sent)
                 for field in ('deskewed_stamp','deskewed_skew_ms','deskewed_obstacle_cells',
-                              'deskewed_only_cells','confirmed_scan_cells','structure_unknown_cells',
-                              'awaiting_ground_cells','scan_unknown_cells'):
+                              'deskewed_only_cells','shared_obstacle_cells','structure_unknown_cells',
+                              'deskewed_unreferenced_cells','inflated_cells','footprint_inflation_m'):
                     timing[field]=snap.get(field)
             timing.update(command_id=snap.get('command_id'),direction_target=snap.get('direction_target'),
                           route_worker_pending=bool(planner and planner.pending),
@@ -622,19 +586,12 @@ def main():
                 timing.update(cloud_drops=dropped.get('cloud',0),
                               centre_recovered=engine.ground_fit.get('centre_recovered',0),
                               planes_reused=engine.ground_fit.get('planes_reused',0))
-            timing.update(transient_scan_cells=snap.get('transient_scan_cells'),
-                          start_zone_unknown_cells=snap.get('start_zone_unknown_cells'),
-                          start_zone_review_waived_cells=snap.get('start_zone_review_waived_cells',0),
-                          unresolved_cells=snap.get('unresolved_cells'),
+            timing.update(start_zone_unknown_cells=snap.get('start_zone_unknown_cells'),
                           sweep_ms=snap['sweep'].get('compute_ms'))
             if reported_rolls!=snap['roll_count']:
                 timing.update(roll_centre_xy=engine.area_centre.tolist(),
                               roll_source_stamp=snap['last_roll_stamp'])
                 reported_rolls=snap['roll_count']
-            if 'history_cleared_total' in snap and reported_clears!=snap['history_cleared_total']:
-                reported_clears=snap['history_cleared_total']
-                timing.update(history_cleared_total=reported_clears,
-                              cleared_indices=snap['ground_fit'].get('cleared_indices',[]))
             if link:
                 deadline=packet.get('deadline')
                 timing.update(permit=packet['reason'],requested_at=requested_at,
@@ -663,11 +620,6 @@ def main():
                 timing['pursuit'] = snap['pursuit']
             tracking.observe(snap,timing)
             failure=sweep_failure(snap)
-            if link:
-                review_status=review.update(engine,snap,failure,sent,
-                    owner=='MANUAL' and requested_at is None and not last_input_error,review_request)
-                if review_status:
-                    timing['start_review']=review_status
             failure_key=None
             if failure is not None:
                 timing['sweep_failure']=failure
@@ -734,11 +686,7 @@ def main():
                 label.color.g=.55
             if snap['ground_coverage_ratio'] is not None:
                 label.text+='\nGround %.1f%%'%(100*snap['ground_coverage_ratio'])
-                if engine.scan:
-                    label.text+=' | Mixed %d | Await ground %d'%(
-                        snap['structure_unknown_cells'],snap['awaiting_ground_cells'])
-                else:
-                    label.text+=' | Low %d | Unresolved %d'%(snap['low_return_cells'],snap['unresolved_cells'])
+                label.text+=' | Mixed %d'%snap['structure_unknown_cells']
                 label.text+=' | '+snap['ground_fit']['state']
                 fit=snap['ground_fit']
                 if 'refined_cells' in fit:
@@ -747,12 +695,10 @@ def main():
                 if 'body_candidates' in fit:
                     label.text+='\nBody %d/%d | Sweep %d/%d'%(
                         fit['body_refined'],fit['body_candidates'],fit['sweep_refined'],fit['sweep_candidates'])
-                if settings.get('history_ground_review'):
-                    label.text+=' | Review %d | Cleared %d'%(snap['history_reviewing'],snap['history_cleared_total'])
             if 'deskewed_obstacle_cells' in snap:
-                label.text+='\nScan %d | Confirmed %d | Unknown %d | Skew %.0f ms'%(
-                    snap['deskewed_obstacle_cells'],snap['confirmed_scan_cells'],
-                    snap['scan_unknown_cells'],snap['deskewed_skew_ms'])
+                label.text+='\nScan %d | Both %d | No ref %d | Skew %.0f ms'%(
+                    snap['deskewed_obstacle_cells'],snap['shared_obstacle_cells'],
+                    snap['deskewed_unreferenced_cells'],snap['deskewed_skew_ms'])
             if snap['planned_distance_m'] is not None:
                 label.text+=' | Path end %.2f m'%snap['planned_distance_m']
                 if 'min_distance_m' in snap.get('edt', {}):
