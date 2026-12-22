@@ -13,6 +13,7 @@ import zlib
 import numpy as np
 from scipy.ndimage import distance_transform_edt, binary_dilation, label, maximum_filter
 from scipy.spatial.transform import Rotation
+from navigation.core import integrate_twist
 from native.deskewed import Deskewed
 from native.pure_pursuit import select_arc
 from native.footprint_sweep import check_sweep, initial_body_overlap
@@ -552,7 +553,20 @@ class Reference:
     def matches(self, key, now):
         return self.key == key and 0 <= now-self.started < .30
 
-    def validated_suffix(self, start, origin, res, grid, ground):
+    def validated_suffix(self, start, origin, res, grid, ground, *, report=None):
+        """Only return a fully usable suffix. A clear prefix is diagnostic
+        evidence for waiting, never a route that may grant a new lease."""
+        def reject(reason, cell=None, prefix=None):
+            if report is not None:
+                report['reason'] = reason
+                if cell is not None:
+                    x,y = map(int,cell)
+                    report.update(cell=[x,y],cell_xy=(origin+(np.array([x,y])+.5)*res).tolist(),
+                                  grid_value=int(grid[y,x]))
+                if prefix is not None and len(prefix)>1:
+                    report['prefix_end_xy'] = (origin+(prefix[-1]+.5)*res).tolist()
+            return None
+
         # World cells survive a rolling origin. Trim only the first few
         # already traversed cells; never jump to a later hairpin.
         offset = np.rint((self.origin-origin)/res).astype(int)
@@ -565,18 +579,56 @@ class Reference:
             # replacement edge and both diagonal side cells below.
             if (len(self.cells)<3 or
                     max(abs(a-b) for a,b in zip(first,self.cells[1])) != 1):
-                return None
+                return reject('start_off_route')
             cells = np.asarray((first,)+self.cells[1:],int)+offset
         else:
             if len(self.cells)-index < 2:
-                return None
+                return reject('at_route_end')
             cells = np.asarray(self.cells[index:],int)+offset
         x,y = cells.T
-        if (x.min()<0 or y.min()<0 or x.max()>=grid.shape[1] or y.max()>=grid.shape[0]
-                or not ground[y[-1],x[-1]] or grid[y,x].any()
-                or grid[y[1:],x[:-1]].any() or grid[y[:-1],x[1:]].any()):
-            return None
+        if x.min()<0 or y.min()<0 or x.max()>=grid.shape[1] or y.max()>=grid.shape[0]:
+            return reject('route_outside_grid')
+        # A blocked corner belongs to the edge entering the following cell.
+        bad = grid[y,x]!=0
+        side_x = grid[y[:-1],x[1:]]!=0
+        side_y = grid[y[1:],x[:-1]]!=0
+        bad[1:] |= side_x | side_y
+        if bad.any():
+            i = int(bad.argmax())
+            if i and side_x[i-1]:
+                return reject('diagonal_blocked',(x[i],y[i-1]),cells[:i])
+            if i and side_y[i-1]:
+                return reject('diagonal_blocked',(x[i-1],y[i]),cells[:i])
+            return reject('cell_blocked',cells[i],cells[:i])
+        if not ground[y[-1],x[-1]]:
+            return reject('goal_no_ground',cells[-1],cells[:-1])
         return cells
+
+
+def prefix_covers_motion(report, position, required):
+    """Both the last usable centre and the first bad cell must be distant."""
+    return (report.get('reason') in ('cell_blocked','diagonal_blocked','goal_no_ground')
+            and 'prefix_end_xy' in report and 'cell_xy' in report
+            and math.dist(position,report['prefix_end_xy']) >= required
+            and math.dist(position,report['cell_xy']) >= required)
+
+
+def arc_block(grid, origin, res, position, yaw, speed, rate, horizon):
+    """Extra waiting-only check on the current inflated route grid.
+    Bound every centre between consecutive samples by half a step of travel.
+    The independent full rectangle sweep still checks factory voxels.
+    """
+    steps = max(1,math.ceil(abs(speed)*horizon/(.5*res)))
+    pad = abs(speed)*horizon/(2*steps)
+    for i in range(steps+1):
+        centre,_ = integrate_twist(position,yaw,speed,rate,horizon*i/steps)
+        x0,y0 = np.floor((centre-origin-pad)/res).astype(int)
+        x1,y1 = np.floor((centre-origin+pad)/res).astype(int)
+        for y in range(y0,y1+1):
+            for x in range(x0,x1+1):
+                if not (0<=y<grid.shape[0] and 0<=x<grid.shape[1]) or grid[y,x]!=0:
+                    return [int(x),int(y)]
+    return None
 
 
 class RoutePlanner:
@@ -612,18 +664,38 @@ class RoutePlanner:
         self.dispatched = (self.reference, snap['tracking_started'],
                            tuple(snap['candidate']), snap['pursuit'])
 
-    def transition(self, key, now, start, origin, res, grid, ground):
-        # Only the direction may change. Never bridge a reset, stale route,
-        # new A+B gesture, changed resolution or blocked path.
+    def transition(self, key, now, start, origin, res, grid, ground,
+                   position, yaw, settings, report):
+        """Check the last dispatched motion while its replacement is pending.
+        Never re-arm, extend the lease, or take a twist from a pending job.
+        """
         if not self.tracking or self.dispatched is None:
+            report['wait'] = 'not_tracking'
             return None
         ref, _, twist, pursuit = self.dispatched
-        if (ref.key[2] == key[2] or
-                not ref.matches(key[:2]+(ref.key[2],)+key[3:],now) or
-                ref.validated_suffix(start,origin,res,grid,ground) is None):
+        same = ref.key[2] == key[2]
+        report.update(same_command=same,prior_age_ms=round(1000*(now-ref.started),2))
+        if not ref.matches(key[:2]+(ref.key[2],)+key[3:],now):
+            report['wait'] = 'reference_expired_or_reset'
             return None
+        check = report['prior'] = {}
+        full = ref.validated_suffix(start,origin,res,grid,ground,report=check)
+        if full is None:
+            # Only a same-command replan can bridge a distant change. Keep
+            # the lookahead, sweep travel and body extents ahead of the dog.
+            reach = max(pursuit['lookahead_m'],abs(twist[0])*settings['sweep_horizon_s'])
+            reach += (.5*math.hypot(settings['robot_length_m'],settings['robot_width_m'])
+                      + settings['collision_margin_m'] + (res+key[3])*math.sqrt(.5))
+            report['required_m'] = round(reach,3)
+            if not same or not prefix_covers_motion(check,position,reach):
+                report['wait'] = 'insufficient_clear_route'
+                return None
+        hit = arc_block(grid,origin,res,position,yaw,*twist,settings['sweep_horizon_s'])
+        if hit is not None:
+            report.update(wait='arc_blocked',arc_cell=hit)
+            return None
+        report['wait'] = 'full_route' if full is not None else 'clear_prefix'
         return (*twist,pursuit['bearing_rad'])
-
 
     def invalidate(self):
         self.epoch += 1
@@ -1546,11 +1618,18 @@ class ObstaclePreview:
                        directional=directional,latch=self.latch_direction_goal,
                        axis=axis if directional else None, norm=norm if directional else None)
         ref = planner.poll(key,mono) if use_reference else None
-        suffix = ref.validated_suffix(start,origin,res,grid,ground) if ref else None
+        reuse = {}
+        suffix = ref.validated_suffix(start,origin,res,grid,ground,report=reuse) if ref else None
         # Never run a full search on the live safety loop. An unverified
         # route can yield a wait before ownership, never a motion permit.
         if use_reference and suffix is None:
+            out['route_review'] = reuse
+            if ref is None:
+                reuse['reason'] = 'no_matching_reference'
+            elif 'cell' in reuse:
+                reuse['evidence'] = evidence(reuse['cell'])
             if planner.failure is not None:
+                reuse['reason'] = 'search_failed'
                 out.update(planner.failure['fields'],reason=planner.failure['reason'])
                 return out
             planner.request(request)
@@ -1558,13 +1637,17 @@ class ObstaclePreview:
             if ref is not None and len(ref.cells)<2:
                 out['reason'] = 'route_only_or_at_goal'
                 return out
-            prior = planner.transition(key,mono,start,origin,res,grid,ground)
+            prior = planner.transition(key,mono,start,origin,res,grid,ground,pos[:2],yaw,self.s,reuse)
+            if 'arc_cell' in reuse:
+                reuse['arc_evidence'] = evidence(reuse['arc_cell'])
             if prior and self.ground_fit['state']=='connected':
                 sweep,visual = check_sweep(self.s,pos[:2],yaw,*prior,self.voxel_size,
                     xy=xy,inside=inside,voxel_obstacles=voxel_obstacles)
                 out.update(sweep=sweep,sweep_visual=visual)
-                out['reason'] = ('retarget_check_clear' if sweep['state']=='clear'
-                                 and sweep['first_block'] is None else 'sweep_'+sweep['state'])
+                if sweep['state']=='clear' and sweep['first_block'] is None:
+                    out['reason'] = 'replan_check_clear' if reuse['same_command'] else 'retarget_check_clear'
+                else:
+                    out['reason'] = 'sweep_'+sweep['state']
             return out
         if planner is not None and planner.tracking and not use_reference:
             out['reason'] = ('start_clearance_route_only' if departure is not None

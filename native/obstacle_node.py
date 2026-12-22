@@ -134,6 +134,14 @@ def refresh_delay(now, deadline, previous, cost, urgent):
     return left
 
 
+def can_wait_without_renewal(reason, owner, request, previous_request,
+                             deadline, now, input_deadline):
+    """Silence is bounded by the executor's existing watchdog, never a lease."""
+    return (reason in ('replan_check_clear','retarget_check_clear')
+            and owner=='PLANNER' and request is not None and request==previous_request
+            and deadline is not None and now < deadline <= input_deadline)
+
+
 def encode_plan(packet):
     """Serialize first, then check the remaining lease immediately before send."""
     data = json.dumps(packet,allow_nan=False).encode()
@@ -380,7 +388,8 @@ def main():
                 area_centre=engine.area_centre.tolist() if engine.area_centre is not None else None,
                 goal=engine.goal.tolist() if engine.goal is not None else None))+'\n')
     start=0.
-    previous_send=previous_deadline=None
+    previous_send=previous_deadline=previous_request=None
+    waiting_route=False
     skipped_ready=0
     skipped_ms=0.
     scan_trace=deque(maxlen=32)
@@ -406,7 +415,7 @@ def main():
                     if owner=='PLANNER':
                         delay=tracking_delay(start,now,delay,previous_deadline,check_cost,bool(scans))
                         delay=min(delay,max(0.,start+SAFETY_PERIOD-now))
-                        if planner.dispatched:
+                        if planner.dispatched and not waiting_route:
                             delay=min(delay,max(0.,planner.dispatched[1]+MIN_CHECK_PERIOD-now))
                     elif scans:
                         delay=scan_delay(start,now,delay,previous_deadline,check_cost,
@@ -516,15 +525,23 @@ def main():
             if link:
                 packet=plan_packet(engine,snap,plan_start,last_input_error or engine.zone_error)
                 limiter=packet.get('limit')
-                # A changed key cannot renew the previous command. Until the
-                # worker replies, only tolerate the unexpired remainder after
-                # rechecking the old corridor and the actual twist on this map.
-                if (packet['reason']=='retarget_check_clear' and owner=='PLANNER'
-                        and previous_deadline and computed < previous_deadline):
-                    timings.write(json.dumps(dict(mono=computed,reason=packet['reason'],
-                        command_id=snap.get('command_id'),permit='not_renewed',
-                        previous_left_ms=remaining_ms(previous_deadline,computed)))+'\n')
-                    continue
+                # Do not grant or extend motion on the strength of a prefix.
+                # The paired worker still checks the remote and original
+                # deadline independently, including while A* is running.
+                waiting_route=False
+                if packet['reason'] in ('retarget_check_clear','replan_check_clear'):
+                    valid_until=min(engine.pose_clock.deadline,engine.voxel_clock.deadline,
+                                    engine.scan.clock.deadline,engine.direction[1])
+                    waiting_route=can_wait_without_renewal(packet['reason'],owner,requested_at,
+                        previous_request,previous_deadline,time.monotonic(),valid_until)
+                    if waiting_route:
+                        timings.write(json.dumps(dict(mono=computed,reason=packet['reason'],
+                            command_id=snap.get('command_id'),permit='not_renewed',
+                            requested_at=requested_at,route_review=snap['route_review'],
+                            sweep=snap['sweep']['state'],route_worker_pending=bool(planner.pending),
+                            previous_left_ms=remaining_ms(previous_deadline,computed)))+'\n')
+                        continue
+                    packet['reason']='replan_wait_not_permitted'
                 # A completed replacement takes priority over a positive
                 # decision on its predecessor. Never suppress a veto.
                 if packet['reason']=='ready' and pending is not None and pending.done():
@@ -578,6 +595,8 @@ def main():
             timing.update(command_id=snap.get('command_id'),direction_target=snap.get('direction_target'),
                           route_worker_pending=bool(planner and planner.pending),
                           tracking_rechecked=snap.get('tracking_rechecked',False))
+            if 'route_review' in snap:
+                timing['route_review']=snap['route_review']
             timing.update(stages)
             if map_ms is not None:
                 timing.update(cloud_drops=dropped.get('cloud',0),
@@ -604,6 +623,7 @@ def main():
                               plan_left_ms=remaining_ms(deadline,sent) if deadline is not None else None,
                               previous_left_ms=remaining_ms(previous_deadline,sent) if previous_deadline is not None else None)
                 previous_deadline=deadline
+                previous_request=requested_at if deadline is not None else None
             previous_send=sent
             # The plan packet is already sent. Never wait for the 1 Hz report
             # to persist a failure, even if it lasts for only a single check.
