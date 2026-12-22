@@ -73,10 +73,12 @@ class Deskewed:
             self.classified_pair = pair
             engine._projection = None
         solid = engine.voxel_obstacles - engine.ground
-        engine.obstacles = solid | self.hits
+        # A scan can confirm a mixed voxel column, never create a red cell alone.
+        shared = self.hits & engine.voxel_obstacles
+        engine.obstacles = solid | shared
         out.update(deskewed_unreferenced_cells=self.unreferenced,
                    deskewed_obstacle_cells=len(self.hits),obstacle_cells=len(engine.obstacles),
-                   shared_obstacle_cells=len(self.hits & engine.voxel_obstacles),
+                   shared_obstacle_cells=len(shared),
                    deskewed_only_cells=len(self.hits-engine.voxel_obstacles))
         return None
 
