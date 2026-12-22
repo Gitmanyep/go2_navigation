@@ -12,6 +12,7 @@
 | 原厂点云、滚动地形、体素 | [原厂雷达与 RViz](native/README.md) |
 | 静态障碍路径预览 | [原厂体素和里程计](docs/obstacle_only_preview.md) |
 | 方向输入 | `scripts/physical_keypad.py`，供原厂路径预览订阅 |
+| 声学方向和路径预览 | [UDP 接口与 RViz](docs/acoustic_preview.md) · `./bin/go2-obstacle-preview --acoustic` |
 | 手动面板和只读监测 | `./bin/go2-nav manual-preview`、`manual-live` 和 `monitor` |
 | 离线 PCD 分析 | `python3 -m navigation.inspect_pcd /path/to/map.pcd --output logs/pcd-review` |
 

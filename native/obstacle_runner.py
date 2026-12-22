@@ -2,6 +2,7 @@
 import argparse
 import datetime
 import hashlib
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -16,23 +17,42 @@ ROOT=Path(__file__).resolve().parents[1]
 
 def main():
     parser=argparse.ArgumentParser(description=__doc__,allow_abbrev=False)
-    parser.add_argument('--remote-live',action='store_true',help='Enable real Go2 control after remote A+B authorization')
+    mode_group=parser.add_mutually_exclusive_group()
+    mode_group.add_argument('--remote-live',action='store_true',help='Enable real Go2 control after remote A+B authorization')
+    mode_group.add_argument('--acoustic',action='store_true',help='Receive UDP bearings and preview only (no handoff)')
+    parser.add_argument('--acoustic-bind',type=ipaddress.IPv4Address,help='Local UDP address (default 127.0.0.1)')
+    parser.add_argument('--acoustic-peer',type=ipaddress.IPv4Address,help='Allowed sender IPv4 (default 127.0.0.1)')
+    parser.add_argument('--acoustic-port',type=int,help='UDP port (default 5005)')
+    parser.add_argument('--mic-rotation-file',type=Path,help='Calibrated mic_array to body 3x3 JSON matrix')
     parser.add_argument('--seconds',type=float)
     parser.add_argument('--no-rviz',action='store_true')
     parser.add_argument('--settings',type=Path,default=ROOT/'config/native_obstacle_plan.json')
     a=parser.parse_args()
+    if not a.acoustic and any(v is not None for v in (
+            a.acoustic_bind,a.acoustic_peer,a.acoustic_port,a.mic_rotation_file)):
+        parser.error('sound options require --acoustic')
+    if a.acoustic_port is not None and not 1<=a.acoustic_port<=65535:
+        parser.error('invalid UDP port')
+    ros2=a.acoustic and not Path('/opt/ros/noetic/setup.bash').exists()
+    setup='/opt/ros/humble/setup.bash' if ros2 else '/opt/ros/noetic/setup.bash'
+    if a.acoustic and not Path(setup).exists():
+        parser.error('acoustic preview requires ROS Noetic or Humble')
     if a.remote_live and a.settings.resolve() != (ROOT/'config/native_obstacle_plan.json').resolve():
         parser.error('remote-live requires the project obstacle settings')
     if a.seconds is not None and not 0<a.seconds<=3600:parser.error('seconds outside 0..3600')
     cfg=json.loads((ROOT/'config/native_lidar.json').read_text())
-    run=ROOT/'logs'/('obstacle_only_'+datetime.datetime.now().strftime('%Y%m%d_%H%M%S'))
+    run=ROOT/'logs'/(('acoustic_' if a.acoustic else 'obstacle_only_')+datetime.datetime.now().strftime('%Y%m%d_%H%M%S'))
     run.mkdir(parents=True,exist_ok=False)
     env=dict(os.environ,ROS_MASTER_URI='http://127.0.0.1:11311',ROS_IP='127.0.0.1',
         PYTHONDONTWRITEBYTECODE='1',PYTHONNOUSERSITE='1',DISPLAY=cfg['display'],XAUTHORITY=str(Path.home()/'.Xauthority'))
     for key in ('ROS_HOSTNAME','PYTHONHOME','PYTHONPATH'):env.pop(key,None)
+    if ros2:
+        env=dict(os.environ,ROS_LOCALHOST_ONLY='1',PYTHONDONTWRITEBYTECODE='1',PYTHONNOUSERSITE='1')
     stop=False;children=[];streams=[];commands=[];code=0
     worker=None
     mode='remote_live' if a.remote_live else 'obstacle_only_ground_preview'
+    if a.acoustic:
+        mode='acoustic_preview'
     record=dict(mode=mode, motion_commands_sent=None if a.remote_live else 0)
     def stopped(*_):
         nonlocal stop
@@ -40,16 +60,23 @@ def main():
     signal.signal(signal.SIGTERM,stopped);signal.signal(signal.SIGINT,stopped)
     signal.signal(signal.SIGHUP,stopped)
     def spawn(name,cmd,*,fds=(),sdk_env=None):
-        command=cmd if sdk_env else ['/bin/bash','-c','source /opt/ros/noetic/setup.bash; exec "$@"','go2-obstacle-preview',*cmd]
+        command=cmd if sdk_env else ['/bin/bash','-c','source '+setup+' && exec "$@"','go2-obstacle-preview',*cmd]
         stream=(run/(name+'.log')).open('w');streams.append(stream)
         child=subprocess.Popen(command,cwd=ROOT,env=sdk_env or env,pass_fds=fds,stdout=stream,stderr=subprocess.STDOUT,start_new_session=True)
         children.append(child);commands.append(dict(name=name,command=command,pid=child.pid))
         return child
     try:
-        try:alive=xmlrpc.client.ServerProxy(env['ROS_MASTER_URI']).getPid('/obstacle_preview_launcher')[0]==1
+        try:alive=ros2 or xmlrpc.client.ServerProxy(env['ROS_MASTER_URI']).getPid('/obstacle_preview_launcher')[0]==1
         except (OSError,xmlrpc.client.Error):alive=False
         if not alive:raise RuntimeError('Start the existing native voxel display / ROS master first; this launcher only subscribes.')
         planner=[sys.executable,str(ROOT/'native/obstacle_node.py'),'--settings',str(a.settings.resolve()),'--output',str(run)]
+        if a.acoustic:
+            planner[1]=str(ROOT/'native/acoustic_preview.py')
+            planner.extend(['--bind',str(a.acoustic_bind or '127.0.0.1'),
+                            '--peer',str(a.acoustic_peer or '127.0.0.1'),
+                            '--port',str(a.acoustic_port or 5005)])
+            if ros2:planner.append('--ros2')
+            if a.mic_rotation_file:planner.extend(['--mic-rotation-file',str(a.mic_rotation_file.resolve())])
         if a.remote_live:
             print('REMOTE LIVE | A+B can authorize motion | LOG',run,flush=True)
             sdk_env=dict(env,PYTHONPATH='/home/unitree/unitree_sdk2_python',CYCLONEDDS_HOME=cfg['cyclonedds_home'],
@@ -63,9 +90,13 @@ def main():
                     fds=(sdk_end.fileno(),),sdk_env=sdk_env)
         else:
             node=spawn('planner',planner)
-        if not a.no_rviz:spawn('rviz',['rviz','-d',str(ROOT/'config/native_obstacle_plan.rviz')])
+        view='native_obstacle_plan.rviz'
+        if a.acoustic:view='acoustic_humble.rviz' if ros2 else 'acoustic_noetic.rviz'
+        if not a.no_rviz:spawn('rviz',['rviz2' if ros2 else 'rviz','-d',str(ROOT/'config'/view)])
         paths=['native/deskewed.py','native/obstacle_plan.py','native/pure_pursuit.py','native/local_ground.py','native/footprint_sweep.py','navigation/core.py',
-               'native/obstacle_node.py','native/marker_worker.py','native/obstacle_runner.py','config/native_obstacle_plan.rviz']
+               'native/obstacle_runner.py','config/'+view]
+        paths.extend(['native/acoustic.py','native/acoustic_preview.py'] if a.acoustic else
+                     ['native/obstacle_node.py','native/marker_worker.py'])
         if a.remote_live:
             paths.extend(['control/plan_link.py','control/planner_handoff.py','control/remote_handoff_preview.py',
                           'control/factory_backend.py','control/manual_panel.py'])

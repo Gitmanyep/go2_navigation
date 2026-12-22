@@ -560,10 +560,17 @@ class Reference:
         try:
             index = self.cells.index(first,0,4)
         except ValueError:
-            return None
-        if len(self.cells)-index < 3:
-            return None
-        cells = np.asarray(self.cells[index:],int)+offset
+            # A lateral step during the worker's search may miss the first
+            # cell. Only reconnect to the very next neighbour. Validate the
+            # replacement edge and both diagonal side cells below.
+            if (len(self.cells)<3 or
+                    max(abs(a-b) for a,b in zip(first,self.cells[1])) != 1):
+                return None
+            cells = np.asarray((first,)+self.cells[1:],int)+offset
+        else:
+            if len(self.cells)-index < 2:
+                return None
+            cells = np.asarray(self.cells[index:],int)+offset
         x,y = cells.T
         if (x.min()<0 or y.min()<0 or x.max()>=grid.shape[1] or y.max()>=grid.shape[0]
                 or not ground[y[-1],x[-1]] or grid[y,x].any()
@@ -578,9 +585,49 @@ class RoutePlanner:
         self.executor = executor
         self.pending = self.reference = self.refresh = self.diagnostics = None
         self.epoch = 0
+        self.notify = None
+        self.tracking = False
+        self.dispatched = self.failure = None
+        self.pending_key = None
+
+    def finished(self):
+        return self.pending is not None and self.pending.done()
+
+    def request(self, job):
+        # One running search, at most one queued replacement. Only the
+        # safety loop consumes the result. Workers never access the engine.
+        if self.pending is not None:
+            if self.pending_key == job['key']:
+                return
+            self.pending.cancel()
+        self.pending_key = job['key']
+        self.pending = self.executor.submit(_search_reference, **job)
+        if self.notify is not None:
+            self.pending.add_done_callback(self.notify)
+
+    def sent(self, snap):
+        if self.reference is None or not snap.get('route_reused'):
+            self.dispatched = None
+            return
+        self.dispatched = (self.reference, snap['tracking_started'],
+                           tuple(snap['candidate']), snap['pursuit'])
+
+    def transition(self, key, now, start, origin, res, grid, ground):
+        # Only the direction may change. Never bridge a reset, stale route,
+        # new A+B gesture, changed resolution or blocked path.
+        if not self.tracking or self.dispatched is None:
+            return None
+        ref, _, twist, pursuit = self.dispatched
+        if (ref.key[2] == key[2] or
+                not ref.matches(key[:2]+(ref.key[2],)+key[3:],now) or
+                ref.validated_suffix(start,origin,res,grid,ground) is None):
+            return None
+        return (*twist,pursuit['bearing_rad'])
+
 
     def invalidate(self):
         self.epoch += 1
+        self.dispatched = self.failure = None
         self.reference = self.refresh = self.diagnostics = None
         if self.pending is not None:
             self.pending.cancel()
@@ -588,15 +635,18 @@ class RoutePlanner:
 
     def submit_refresh(self):
         if self.refresh is not None and self.pending is None:
-            self.pending = self.executor.submit(_search_reference, **self.refresh)
+            self.request(self.refresh)
         self.refresh = None
 
     def poll(self, key, now):
-        if self.pending is not None and self.pending.done():
+        self.failure = None
+        if self.finished():
             result, self.pending = self.pending.result(), None
             ref = result['reference']
             if ref.matches(key,now) and (self.reference is None or ref.started > self.reference.started):
                 self.remember(result)
+                if not ref.cells:
+                    self.failure = result
         if self.reference is not None and not self.reference.matches(key,now):
             self.reference = self.diagnostics = None
         return self.reference
@@ -689,6 +739,7 @@ class ObstaclePreview:
             self.s['history_ground_review'] = False
         self.latch_direction_goal = latch_direction_goal
         self.direction_target = None
+        self.direction_command = None
         self.voxel_clock = StreamLease(timeout=self.s['input_timeout_s'])
         self.scan = (Deskewed(self.s,StreamLease(self.s['deskewed_timeout_s']))
                      if self.s.get('topics',{}).get('deskewed') else None)
@@ -992,11 +1043,15 @@ class ObstaclePreview:
             raise ValueError('goal_frame_or_value_invalid')
         self.goal, self.direction = xy.copy(), None
 
-    def set_direction(self, vector, receipt_mono):
+    def set_direction(self, vector, receipt_mono, *, command=None):
         v = np.asarray(vector, float)
         if v.shape != (3,) or not np.isfinite(v).all() or abs(v[2]) > 1e-6:
             raise ValueError('horizontal_body_direction_required')
+        if self.direction_command != command:
+            self.direction_target = None
+        self.direction_command = command
         if np.linalg.norm(v[:2]) < 1e-6:
+            self.direction_target = None
             if self.direction is not None:
                 self.goal = self.direction = None
             return
@@ -1277,7 +1332,15 @@ class ObstaclePreview:
         self._projection = key, layers
         return layers
 
-    def snapshot(self, mono, *, planner=None):
+    def snapshot(self, mono, *, planner=None, preview_target_xy=None):
+        # Acoustic preview owns a separate engine. Its target is already in
+        # odom, is never latched here and must not enter a handoff session.
+        if preview_target_xy is not None:
+            if self.remote_start or planner is not None or self.direction is not None or self.goal is not None:
+                raise ValueError('exclusive_preview_target_required')
+            preview_target_xy = np.asarray(preview_target_xy, dtype=float)
+            if preview_target_xy.shape != (2,) or not np.isfinite(preview_target_xy).all():
+                raise ValueError('invalid_preview_target')
         self.corridor_sample = None
         if planner is not None:
             planner.refresh = None
@@ -1374,6 +1437,9 @@ class ObstaclePreview:
             # the real circle or substitute a preview for a failed A+B press.
             declared = np.zeros_like(inside)
             centre = self.start_zone_centre
+            if preview_target_xy is not None:
+                centre = pos[:2]
+                out['preview_start_xy'] = centre.tolist()
             if (self.remote_start and self.zone_press is None and centre is None
                     and self.direction is not None and mono <= self.direction[1]):
                 centre = pos[:2]
@@ -1414,7 +1480,15 @@ class ObstaclePreview:
                    assumed_usable_cells=int(np.sum(grid==0)), blocked_cells=int(np.sum(grid>=50)), observed_obstacle_cells=int(np.sum(grid==100)), inflated_cells=int(np.sum(grid==50)),
                    footprint_inflation_m=margin)
         target = self.goal
-        if self.direction is not None:
+        directional = self.direction is not None or preview_target_xy is not None
+        if preview_target_xy is not None:
+            target = preview_target_xy
+            axis = target-pos[:2]
+            norm = np.linalg.norm(axis)
+            if norm <= res:
+                out.update(reason='direction_goal_reached', goal=target.tolist())
+                return out
+        elif self.direction is not None:
             vector, expiry = self.direction
             if mono > expiry:
                 out['reason'] = 'direction_expired'; return out
@@ -1429,6 +1503,9 @@ class ObstaclePreview:
                 if self.direction_target is None:
                     self.direction_target = target.copy()
                 target = self.direction_target
+                out['direction_target'] = target.tolist()
+                if self.direction_command is not None:
+                    out['command_id'] = self.direction_command[1]
                 axis = target-pos[:2]
                 norm = np.linalg.norm(axis)
                 if norm <= res:
@@ -1460,17 +1537,39 @@ class ObstaclePreview:
         use_reference = (planner is not None and self.direction is not None
                          and self.zone_press is not None and self.zone_error is None
                          and departure is None and self.latch_direction_goal)
-        key = (self.generation,self.zone_press,tuple(target),self.voxel_size,
+        key = (self.generation,self.zone_press,(tuple(target),self.direction_command),self.voxel_size,
                planner.epoch if planner is not None else None)
         request = dict(key=key,mono=mono,stamp=self.source_stamp,settings=self.s,
                        origin=origin,xy=xy,pos=pos,target=target,grid=grid,blocked=blocked,
                        ground=ground,hazards=obstacle | uncertain,start=start,goal=goal,
                        departure=departure,evidence=out['requested_goal_evidence'],
-                       directional=self.direction is not None,latch=self.latch_direction_goal,
-                       axis=axis if self.direction is not None else None,
-                       norm=norm if self.direction is not None else None)
+                       directional=directional,latch=self.latch_direction_goal,
+                       axis=axis if directional else None, norm=norm if directional else None)
         ref = planner.poll(key,mono) if use_reference else None
         suffix = ref.validated_suffix(start,origin,res,grid,ground) if ref else None
+        # Never run a full search on the live safety loop. An unverified
+        # route can yield a wait before ownership, never a motion permit.
+        if use_reference and suffix is None:
+            if planner.failure is not None:
+                out.update(planner.failure['fields'],reason=planner.failure['reason'])
+                return out
+            planner.request(request)
+            out['reason'] = 'route_pending'
+            if ref is not None and len(ref.cells)<2:
+                out['reason'] = 'route_only_or_at_goal'
+                return out
+            prior = planner.transition(key,mono,start,origin,res,grid,ground)
+            if prior and self.ground_fit['state']=='connected':
+                sweep,visual = check_sweep(self.s,pos[:2],yaw,*prior,self.voxel_size,
+                    xy=xy,inside=inside,voxel_obstacles=voxel_obstacles)
+                out.update(sweep=sweep,sweep_visual=visual)
+                out['reason'] = ('retarget_check_clear' if sweep['state']=='clear'
+                                 and sweep['first_block'] is None else 'sweep_'+sweep['state'])
+            return out
+        if planner is not None and planner.tracking and not use_reference:
+            out['reason'] = ('start_clearance_route_only' if departure is not None
+                             else 'missing_live_direction')
+            return out
         if suffix is not None:
             route = suffix.tolist()
             goal = tuple(route[-1])
@@ -1481,10 +1580,11 @@ class ObstaclePreview:
                        centering=dict(changed=False,compute_ms=0.))
             if ref.selection=='reachable_local':
                 out['goal'] = (origin+(suffix[-1]+.5)*res).tolist()
-            if mono-ref.started>=.15:
+            if mono-ref.started>=.19:
                 planner.refresh = request
             result = planner.diagnostics
             if (result and ref.stamp==self.source_stamp and len(route)==len(ref.cells)
+                    and tuple(route[0])==ref.cells[0]
                     and np.array_equal(origin,ref.origin)):
                 fields = result['fields']
                 out.update(edt=fields['edt'],route_metrics=fields['route_metrics'],
@@ -1492,14 +1592,11 @@ class ObstaclePreview:
             else:
                 result = None
         else:
-            # First acquisition, lost route or an exception: require a new
-            # search before motion. A failed search cannot reuse old geometry.
+            # Standalone preview or a non-driving departure diagnostic.
             result = _search_reference(**request)
             out.update(result['fields'],route_reused=False)
             route = result['reference'].cells
             goal,reason = result['goal'],result['reason']
-            if use_reference:
-                planner.remember(result)
         if result is not None:
             self.corridor_sample = dict(start=tuple(map(int,start)), goal=tuple(map(int,goal)),
                 penalty=result['penalty'], departure=departure, selected=out['route_metrics'],
@@ -1516,9 +1613,20 @@ class ObstaclePreview:
                         return check_sweep(
                             self.s, pos[:2], yaw, v, w, error, self.voxel_size,
                             xy=xy, inside=inside, voxel_obstacles=voxel_obstacles)
-                    sweep, visual, pursuit = select_arc(
-                        self.s, path, pos[:2], yaw, xy[obstacle | uncertain], evaluate,
-                        voxel_size=self.voxel_size)
+                    # Safety checks run on scan arrivals and a 30 Hz timer.
+                    # Between 20 Hz steering updates, revalidate the suffix
+                    # and sweep the exact twist again from the newest pose.
+                    last = planner.dispatched if use_reference and planner.tracking else None
+                    if (last and last[0] is ref and 0 <= mono-last[1] < .05
+                            and last[2][0] > 0):
+                        _,tracking_started,twist,pursuit = last
+                        sweep,visual = evaluate(*twist,pursuit['bearing_rad'])
+                        out.update(tracking_rechecked=True,tracking_started=tracking_started)
+                    else:
+                        sweep, visual, pursuit = select_arc(
+                            self.s, path, pos[:2], yaw, xy[obstacle | uncertain], evaluate,
+                            voxel_size=self.voxel_size)
+                        out['tracking_started'] = mono
                     out['pursuit'] = pursuit
                     # Forward only the exact twist checked by the selected sweep.
                     speed, rate = sweep.get('requested_candidate', (0.,0.))
@@ -1557,7 +1665,10 @@ class ObstaclePreview:
                     speed = self.s['candidate_max_speed_mps']*math.cos(error) if abs(error)<.7 else 0.
                     rate = float(np.clip(1.6*error,-self.s['candidate_max_yaw_rps'],self.s['candidate_max_yaw_rps']))
                     out['sweep']['state'] = 'circle_mode'
-                if 'preview_start_xy' in out:
+                if preview_target_xy is not None:
+                    if reason == 'obstacle_only_path_preview':
+                        reason = 'acoustic_path_preview'
+                elif 'preview_start_xy' in out:
                     if reason == 'obstacle_only_path_preview':
                         reason = 'preview_waiting_for_ab'
                 elif departure is None and out['sweep']['state'] in ('clear','circle_mode'):

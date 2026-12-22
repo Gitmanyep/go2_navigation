@@ -3,7 +3,7 @@ import math
 
 MAX_FORWARD = .50
 MAX_YAW = .80
-MAX_AGE = .35
+MAX_AGE = .30
 
 
 def live_settings(settings):
@@ -38,7 +38,7 @@ def plan_packet(engine, snap, started, input_error):
             or sweep['state'] != 'clear' or sweep['first_block'] is not None
             or sweep['requested_candidate'] != snap['candidate'] or not any(snap['candidate'])):
         return dict(packet, reason='route_only_or_at_goal')
-    limits = dict(plan=started+MAX_AGE,pose=engine.pose_clock.deadline,
+    limits = dict(plan=min(started,snap.get("tracking_started",started))+MAX_AGE,pose=engine.pose_clock.deadline,
                   voxel=engine.voxel_clock.deadline)
     scan = getattr(engine,'scan',None)
     if (scan is None or not scan.clock.valid(started) or scan.clock.last is None
@@ -47,7 +47,8 @@ def plan_packet(engine, snap, started, input_error):
     limits["deskewed"] = scan.clock.deadline
     if engine.direction is not None:
         limits['direction'] = engine.direction[1]
-    source = min(limits,key=limits.get)
+    # Prefer the sensor name when its deadline coincides with the plan cap.
+    source = min(limits,key=lambda k:(limits[k], k == 'plan'))
     return dict(packet, reason='ready', deadline=limits[source], limit=source, twist=snap['candidate'])
 
 

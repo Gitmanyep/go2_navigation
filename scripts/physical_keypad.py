@@ -35,21 +35,40 @@ def main():
     sub = rospy.Subscriber('/go2/obstacle_preview/status',String,receive,queue_size=1)
     session = uuid.uuid4().hex
     seq,key = 0,'5'
+    command_id = 0
+    held = set()
+    releasing = {}
+    def release(event):
+        # X11 auto-repeat may emit a release/press pair with the same timestamp.
+        releasing[event.keycode] = event.time
+    def press(event):
+        code = event.keycode
+        released = releasing.pop(code,None)
+        if code in held and (released is None or released == event.time):
+            return
+        held.add(code)
+        select(event.keysym.replace('KP_',''))
+    def blur(_):
+        # Keep held keys suppressed across focus changes until real release.
+        select('5')
+
     def select(value):
-        nonlocal key,restart
+        nonlocal key,restart,command_id
         if value.lower()=='r' and key=='5':
             restart = True
         if value in KEYS:
             restart=False
             key=value
-            state.set('当前 '+key)
-    def send():
+            command_id+=1
+            state.set('当前 %s  ·  #%d' % (key, command_id))
+            send(periodic=False)
+    def send(periodic=True):
         nonlocal seq,restart
         if rospy.is_shutdown():
             root.destroy()
             return
         seq+=1
-        payload=dict(seq=seq,stamp_sec=rospy.Time.now().to_sec(),frame_id='body',kind='direction',
+        payload=dict(seq=seq,command_id=command_id,stamp_sec=rospy.Time.now().to_sec(),frame_id='body',kind='direction',
                      vector=[*KEYS[key],0],confidence=1.,valid=key!='5',source_id='operator',session_id=session)
         info = latest[1] if latest and time.monotonic()-latest[0]<.5 else None
         if info:
@@ -72,9 +91,11 @@ def main():
             review_label.pack_forget()
         restart=False
         pub.publish(String(data=json.dumps(payload)))
-        root.after(100,send)
-    root.bind('<KeyPress>',lambda event:select(event.keysym.replace('KP_','')))
-    root.bind('<FocusOut>',lambda event:select('5'))
+        if periodic:
+            root.after(100,send)
+    root.bind('<KeyPress>',press)
+    root.bind('<KeyRelease>',release)
+    root.bind('<FocusOut>',blur)
     root.bind('<Escape>',lambda event:root.destroy())
     root.after(0,send)
     root.mainloop()

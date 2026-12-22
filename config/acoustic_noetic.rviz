@@ -1,0 +1,50 @@
+Panels:
+  - Class: rviz/Displays
+    Name: Displays
+Visualization Manager:
+  Class: ""
+  Enabled: true
+  Name: root
+  Global Options:
+    Background Color: 20; 24; 33
+    Fixed Frame: base_link
+    Frame Rate: 20
+  Displays:
+    - Class: rviz/Grid
+      Name: Grid 0.5 m
+      Enabled: true
+      Cell Size: 0.5
+      Plane Cell Count: 22
+      Color: 112; 127; 150
+      Alpha: 0.35
+      Offset:
+        X: 0
+        Y: 0
+        Z: -0.32
+    - Class: rviz/Axes
+      Name: Body axes
+      Enabled: true
+      Length: 0.4
+      Radius: 0.018
+    - Class: rviz/MarkerArray
+      Name: Acoustic bearing and route (PREVIEW ONLY)
+      Enabled: true
+      Marker Topic: /go2/acoustic_preview/markers
+  Tools:
+    - Class: rviz/Interact
+    - Class: rviz/MoveCamera
+    - Class: rviz/Select
+  Views:
+    Current:
+      Class: rviz/Orbit
+      Target Frame: base_link
+      Distance: 8
+      Pitch: 1.23
+      Yaw: 3.14159265
+      Focal Point:
+        X: 0.7
+        Y: 0
+        Z: 0
+Window Geometry:
+  Width: 1200
+  Height: 760

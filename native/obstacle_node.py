@@ -14,6 +14,7 @@ ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT))
 from native.marker_worker import MarkerWorker, PLAN_VISUAL_FIELDS, display_samples
 
+SAFETY_PERIOD = 1./30.
 CHECK_PERIOD = .1
 MIN_CHECK_PERIOD = .05
 
@@ -265,7 +266,7 @@ def main():
     if engine.scan:
         subs.append(rospy.Subscriber(settings['topics']['deskewed'],PointCloud2,
             lambda m:submit('deskewed',m),queue_size=4,buff_size=2**22))
-    next_report=0.;last_input_error=None;direction_seq={}
+    next_report=0.;last_input_error=None;direction_seq={};command_ids={}
     # Keep exactly one fit in flight. Incoming clouds overwrite a single
     # latest slot, never an unbounded executor queue.
     fitter=ThreadPoolExecutor(max_workers=1,thread_name_prefix='ground') if link else None
@@ -279,6 +280,9 @@ def main():
     def fit_done(_):
         with wake:
             wake.notify()
+
+    if planner:
+        planner.notify = fit_done
 
     def commit_pending():
         nonlocal pending, map_ms, stages, last_input_error
@@ -303,7 +307,7 @@ def main():
     def input_one(item):
         nonlocal last_input_error,metadata,pending,fit_start,review_request
         kind,m,mono=item
-        error=None
+        error=command=vector=None
         try:
             if kind=='odom':
                 pp,q=m.pose.pose.position,m.pose.pose.orientation
@@ -346,7 +350,18 @@ def main():
                 if len(direction_seq)>100:raise ValueError('too_many_direction_sessions')
                 direction_seq[key]=seq
                 review_request = d.get('review_xy') if d.get('valid') is False else None
-                engine.set_direction(d['vector'] if d.get('valid') else [0,0,0],receipt)
+                command = d.get('command_id')
+                vector = d['vector'] if d.get('valid') else [0,0,0]
+                if command is not None:
+                    previous = command_ids.get(key)
+                    if (type(command) is not int or command < 0 or
+                            previous and (command < previous[0] or
+                            (command == previous[0] and vector != previous[1]))):
+                        raise ValueError('invalid_direction_command')
+                    command_ids[key] = (command,vector)
+                elif key in command_ids:
+                    raise ValueError('missing_direction_command')
+                engine.set_direction(vector,receipt,command=(key,command) if command is not None else None)
         except (ValueError,KeyError,TypeError) as exc:
             error=last_input_error=kind+':'+str(exc)
             if kind=='deskewed':
@@ -361,6 +376,7 @@ def main():
                 engine.goal=engine.direction=None
         if kind in ('floor','goal','direction'):
             inputs.write(json.dumps(dict(kind=kind,mono=mono,error=error,floor_z=engine.floor_z,
+                command_id=command if not error else None,vector=vector if not error else None,
                 area_centre=engine.area_centre.tolist() if engine.area_centre is not None else None,
                 goal=engine.goal.tolist() if engine.goal is not None else None))+'\n')
     start=0.
@@ -384,14 +400,18 @@ def main():
                 while not rospy.is_shutdown():
                     now=time.monotonic()
                     if pending is not None and pending.done():break
+                    if planner and planner.finished():break
                     if fitter and pending is None and 'cloud' in latest:break
                     delay=check_delay(start,now,latest,events or scans)
                     if owner=='PLANNER':
                         delay=tracking_delay(start,now,delay,previous_deadline,check_cost,bool(scans))
+                        delay=min(delay,max(0.,start+SAFETY_PERIOD-now))
+                        if planner.dispatched:
+                            delay=min(delay,max(0.,planner.dispatched[1]+MIN_CHECK_PERIOD-now))
                     elif scans:
                         delay=scan_delay(start,now,delay,previous_deadline,check_cost,
                                          requested_at is not None and owner=='MANUAL')
-                    if pending is not None and delay<=0:
+                    if pending is not None and delay<=0 and owner!='PLANNER':
                         delay=refresh_delay(now,engine.voxel_clock.deadline,previous_deadline,
                                             check_cost,events or scans or 'direction' in latest)
                     if delay<=0:break
@@ -486,6 +506,8 @@ def main():
                         inputs.write(json.dumps(dict(kind='start_zone',mono=time.monotonic(),
                             pressed_at=pressed_at,error=engine.zone_error,
                             centre_xy=centre.tolist() if centre is not None else None))+'\n')
+            if planner:
+                planner.tracking = owner=='PLANNER'
             plan_start=time.monotonic()
             snap=engine.snapshot(plan_start,planner=planner)
             computed=time.monotonic()
@@ -494,6 +516,15 @@ def main():
             if link:
                 packet=plan_packet(engine,snap,plan_start,last_input_error or engine.zone_error)
                 limiter=packet.get('limit')
+                # A changed key cannot renew the previous command. Until the
+                # worker replies, only tolerate the unexpired remainder after
+                # rechecking the old corridor and the actual twist on this map.
+                if (packet['reason']=='retarget_check_clear' and owner=='PLANNER'
+                        and previous_deadline and computed < previous_deadline):
+                    timings.write(json.dumps(dict(mono=computed,reason=packet['reason'],
+                        command_id=snap.get('command_id'),permit='not_renewed',
+                        previous_left_ms=remaining_ms(previous_deadline,computed)))+'\n')
+                    continue
                 # A completed replacement takes priority over a positive
                 # decision on its predecessor. Never suppress a veto.
                 if packet['reason']=='ready' and pending is not None and pending.done():
@@ -508,13 +539,9 @@ def main():
                 link.send(data)
                 sent=time.monotonic()
                 if packet['reason']=='ready':
-                    # Keep checking the validated suffix, but defer optional
-                    # background A* near expiry. Never defer a required search.
-                    if packet['deadline']-sent > check_cost+MIN_CHECK_PERIOD:
-                        planner.submit_refresh()
-                    else:
-                        planner.refresh=None
-                else:
+                    planner.sent(snap)
+                    planner.submit_refresh()
+                elif packet['reason']!='route_pending':
                     planner.invalidate()
                 snap.update(handoff=control_status,plan_permit=packet['reason'],requested_at=requested_at)
             else:
@@ -548,6 +575,9 @@ def main():
                               'deskewed_only_cells','confirmed_scan_cells','structure_unknown_cells',
                               'awaiting_ground_cells','scan_unknown_cells'):
                     timing[field]=snap.get(field)
+            timing.update(command_id=snap.get('command_id'),direction_target=snap.get('direction_target'),
+                          route_worker_pending=bool(planner and planner.pending),
+                          tracking_rechecked=snap.get('tracking_rechecked',False))
             timing.update(stages)
             if map_ms is not None:
                 timing.update(cloud_drops=dropped.get('cloud',0),
