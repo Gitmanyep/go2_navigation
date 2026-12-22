@@ -197,8 +197,9 @@ class TrackingLog:
                 self.reference = None
         if 'centering' in snap:
             row.update(snap['centering'])
+        if snap.get('path'):
             row['path_xy'] = [pt[:2] for pt in snap['path']]
-        if request is None or timing.get('permit')!='ready':
+        if request is None or timing.get('permit')!='ready' or 'path_xy' not in row:
             self.reference = None
         elif self.reference is None or now-self.reference[1]>=.75:
             # Match the measured first point used by Pure Pursuit. Keep
@@ -225,14 +226,14 @@ def main():
     settings=json.loads(a.settings.read_text())
     link=None
     if a.handoff_fd is not None:
-        from control.plan_link import live_settings, plan_packet
+        from control.plan_link import MAX_AGE, live_settings, plan_packet
         link=socket.socket(fileno=a.handoff_fd)
         link.setblocking(False)
         settings=live_settings(settings)
     control_status='LIVE | WAITING FOR HANDOFF' if link else 'NO CONTROL'
     engine=ObstaclePreview(settings, latch_direction_goal=link is not None, remote_start=link is not None)
     requested_at=None
-    owner=None
+    owner=phase=None
     review=StartReview()
     review_request=None
     rospy.init_node('go2_obstacle_only_path_preview')
@@ -534,7 +535,12 @@ def main():
                 packet=plan_packet(engine,snap,plan_start,last_input_error or engine.zone_error)
                 limiter=packet.get('limit')
                 snap['navigation_task']=engine.navigation_task(plan_start,snap['reason'])
-                # An arc check alone cannot grant or extend motion.
+                # Local-only renewal is restricted to the current active request.
+                if packet.get('local_only'):
+                    if (owner!='PLANNER' or phase!='TRACKING' or requested_at is None
+                            or requested_at!=previous_request or previous_deadline is None
+                            or computed>=previous_deadline):
+                        packet=dict(started=plan_start,reason='local_without_tracking')
                 # The paired worker still checks the remote and original
                 # deadline independently, including while A* is running.
                 waiting_route=False
@@ -566,6 +572,7 @@ def main():
                 link.send(data)
                 sent=time.monotonic()
                 if packet['reason']=='ready':
+                    waiting_route=bool(packet.get('local_only'))
                     planner.sent(snap)
                     planner.submit_refresh()
                 elif packet['reason']=='route_pending':
@@ -632,6 +639,10 @@ def main():
                 deadline=packet.get('deadline')
                 timing.update(permit=packet['reason'],requested_at=requested_at,
                               navigation_task=snap['navigation_task'],
+                              local_only=bool(packet.get('local_only')),plan_cap_ms=MAX_AGE*1000,
+                              tracking_left_ms=remaining_ms(packet['tracking_started']+MAX_AGE,sent)
+                                  if 'tracking_started' in packet else None,
+                              guide_until=snap.get('guide_until'),route_retry=snap.get('route_retry'),
                               pause_until=packet.get('pause_until'),
                               deadline_source=limiter,started=plan_start,
                               dispatch_ms=remaining_ms(sent,computed),
@@ -699,6 +710,10 @@ def main():
             if link:
                 task=snap['navigation_task']
                 label.text+='\nTASK '+task['state']
+                if snap.get('rolling_direction_goal'):
+                    label.text+=' | ROLLING'
+                if snap['reason']=='local_arc_checked':
+                    label.text+=' | LOCAL ARC'
                 if task.get('command_id') is not None:
                     label.text+=' #'+str(task['command_id'])
             if snap['floor_source']=='searching':

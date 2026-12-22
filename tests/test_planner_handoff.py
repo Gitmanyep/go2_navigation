@@ -410,6 +410,43 @@ class HandoffTests(unittest.TestCase):
         self.controller.step()
         self.assertEqual(self.client.arm_deadline,deadline)
 
+    def local_packet(self):
+        self.tx.send(json.dumps(dict(started=self.now,deadline=self.now+.2,
+            tracking_started=self.now,requested_at=1.3,reason='ready',
+            local_only=True,twist=[.22,0.])).encode())
+
+    def test_local_cannot_acquire_or_resume(self):
+        self.local_packet()
+        self.controller.step()
+        self.assertFalse(self.client.api_owned)
+        self.now += .02
+        self.start_then_pause()
+        self.now += .02
+        self.local_packet()
+        self.controller.step()
+        self.assertFalse(self.client.api_owned)
+        self.assertEqual(self.controller.stop_detail['reason'],'local_without_tracking')
+
+    def test_local_renewal_requires_unexpired_tracking(self):
+        self.plan(self.now)
+        self.controller.step()
+        self.now += .1
+        self.local_packet()
+        self.controller.step()
+        self.avoid.Move.assert_called_with(.22,0.,0.)
+        self.now = self.client.arm_deadline
+        self.local_packet()
+        self.controller.step()
+        self.assertFalse(self.client.api_owned)
+
+    def test_backend_matches_500_ms_planner_cap(self):
+        self.plan(self.now)
+        self.controller.step()
+        self.client.renew_plan(self.now+.5)
+        self.assertEqual(self.client.arm_deadline,self.now+.5)
+        with self.assertRaisesRegex(RuntimeError,'planner_lease_expired'):
+            self.client.renew_plan(self.now+.501)
+
     def test_expiry_at_renewal_returns_to_manual(self):
         self.plan(self.now)
         self.controller.step()

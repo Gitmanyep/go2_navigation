@@ -98,7 +98,8 @@ class DeparturePolicyTests(unittest.TestCase):
         info,arcs=_rank_arcs(cfg,[a,b],a,yaw,np.array([[3.05,1.35]]))
         self.assertAlmostEqual(info['curvature'],w/v)
         np.testing.assert_allclose(info['target_xy'],b)
-        self.assertEqual(len(arcs),6)
+        self.assertGreater(len(arcs),6)
+        self.assertGreaterEqual(len({round(v,4) for _,v,w in arcs}),4)
         self.assertTrue(all(0 < speed <= .5 and abs(rate)<=.8 for _,speed,rate in arcs))
         json.dumps([info,arcs],allow_nan=False)
 

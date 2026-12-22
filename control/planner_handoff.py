@@ -40,6 +40,8 @@ def acquisition_state(packet, requested_at, now):
     if (not packet or packet.get('requested_at') != requested_at
             or packet['started'] < requested_at):
         return 'waiting_for_plan'
+    if packet.get('local_only'):
+        return 'waiting_for_plan'
     reason = packet['reason']
     if reason in WAITABLE or (reason == 'ready' and packet['deadline'] <= now):
         return 'waiting_for_plan'
@@ -207,6 +209,10 @@ class Handoff:
                 request = self.request_time()
                 if request is None or packet.get('requested_at') != request:
                     self.cancel(self.cancel_reason or 'plan_request_mismatch')
+                elif packet.get('local_only') and (self.pause is not None
+                        or self.active_request != request or not self.client.armed
+                        or not self.client.api_owned or self.client.needs_release()):
+                    self.cancel('local_without_tracking')
                 elif packet['reason'] in PAUSE_REASONS and self.active_request is not None:
                     self.pause_motion(request)
                 elif checked_twist(packet, time.monotonic()) is None:

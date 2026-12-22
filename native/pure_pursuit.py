@@ -70,6 +70,19 @@ def _rank_arcs(settings, path, position, yaw, hazards, voxel_size=None):
         w = max(-wmax, min(wmax, v*bend))
         proposed.append((name, v, w))
 
+    # More speed choices on either side, plus a straight alternative.
+    # Never exceed the approach speed or the angular rate bound.
+    seen = {(round(v,6),round(w,6)) for _,v,w in proposed}
+    for tag,scale in (('medium',.65),('creep',.3)):
+        for label,bend in (('follow',k),('left',k+1.),('right',k-1.),
+                           ('tight_left',k+2.),('tight_right',k-2.),('straight',0.)):
+            v = min(speed*scale,wmax/max(abs(bend),1e-9))
+            w = max(-wmax,min(wmax,v*bend))
+            pair = round(v,6),round(w,6)
+            if pair not in seen:
+                proposed.append((tag+'_'+label,v,w))
+                seen.add(pair)
+
     # Rank before expensive sweeps. Centre-to-hazard distance is a preference
     # only, never a collision test. Compare the endpoint with the path at the
     # same travelled distance and require progress towards the pursuit point.
@@ -104,7 +117,7 @@ def _rank_arcs(settings, path, position, yaw, hazards, voxel_size=None):
     return info, [proposed[i] for i in order if progress[i] > 0.]
 
 
-def select_arc(settings, path, position, yaw, hazards, evaluate, *, voxel_size=None):
+def select_arc(settings, path, position, yaw, hazards, evaluate, *, voxel_size=None, centre_block=None):
     """Sweep in cost order, return the best fully checked result or a failure."""
     started = time.monotonic()
     info, options = _rank_arcs(settings, path, position, yaw, hazards, voxel_size)
@@ -112,10 +125,10 @@ def select_arc(settings, path, position, yaw, hazards, evaluate, *, voxel_size=N
     if abs(angle) > math.radians(10):
         wmax = settings['candidate_max_yaw_rps']
         options.append(('rotate', 0., max(-wmax, min(wmax, 1.6*angle))))
-    return _check_ranked(options, info, evaluate, started + settings['planning_budget_s'])
+    return _check_ranked(options, info, evaluate, started + settings['planning_budget_s'],centre_block)
 
 
-def _check_ranked(options, info, evaluate, deadline):
+def _check_ranked(options, info, evaluate, deadline, centre_block=None):
     angle = info['bearing_rad']
     attempts = []
     info.update(attempts=attempts, selected=None, proposals=len(options))
@@ -124,6 +137,12 @@ def _check_ranked(options, info, evaluate, deadline):
         if attempts and time.monotonic() >= deadline:
             info['budget_exhausted'] = True
             break
+        if centre_block is not None:
+            cell = centre_block(speed,rate)
+            if cell is not None:
+                attempts.append(dict(name=name,twist=[speed,rate],state='arc_blocked',
+                                     block='grid',cell=cell))
+                continue
         sweep, visual = evaluate(speed, rate, angle)
         hit = sweep['first_block']
         attempts.append(dict(name=name, twist=[speed, rate], state=sweep['state'],

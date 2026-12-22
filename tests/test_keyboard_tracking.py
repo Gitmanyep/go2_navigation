@@ -3,6 +3,7 @@ from concurrent.futures import Future
 import json
 from pathlib import Path
 import unittest
+import numpy as np
 from unittest.mock import Mock, patch
 
 from control.plan_link import MAX_AGE, checked_twist
@@ -68,12 +69,66 @@ class KeyboardTrackingTests(unittest.TestCase):
         pending.set_result(dict(reference=ref))
         self.assertIsNone(self.planner.poll(('kbd',2),1.05))
 
-    def test_lease_cannot_extend_past_300_ms(self):
-        self.assertEqual(MAX_AGE,.30)
-        packet = dict(reason='ready',started=1.,deadline=1.30,twist=[.1,0.])
-        self.assertIsNotNone(checked_twist(packet,1.299))
-        self.assertIsNone(checked_twist(packet,1.30))
-        self.assertIsNone(checked_twist(dict(packet,deadline=1.301),1.10))
+    def test_lease_cannot_extend_past_500_ms(self):
+        self.assertEqual(MAX_AGE,.50)
+        packet = dict(reason='ready',started=1.,deadline=1.50,twist=[.1,0.])
+        self.assertIsNotNone(checked_twist(packet,1.499))
+        self.assertIsNone(checked_twist(packet,1.50))
+        self.assertIsNone(checked_twist(dict(packet,deadline=1.501),1.10))
+        self.assertIsNone(checked_twist(dict(packet,tracking_started=.99),1.10))
+        self.assertIsNone(checked_twist(dict(packet,tracking_started=1.01),1.10))
+
+    def test_roll_retains_bearing_and_requires_tracking(self):
+        e = self.engine
+        e.set_direction([1,0,0],1.,command=('kbd',1))
+        forward,left = np.eye(2)
+        start = np.array([4.605652332305908,1.0814967155456543])
+        first = e.direction_waypoint(start,forward,False)
+        later = start+forward*2.1
+        self.assertIs(first,e.direction_waypoint(later,left,False))
+        advanced = e.direction_waypoint(later,left,True)
+        np.testing.assert_allclose(advanced,later+4*forward)
+        e.set_direction([1,0,0],1.2,command=('kbd',2))
+        np.testing.assert_allclose(e.direction_waypoint(later,left,True),later+4*left)
+        e.s['rolling_direction_goal'] = False
+        self.assertIs(e.direction_target,e.direction_waypoint(later+3*left,left,True))
+
+    def test_guide_cannot_chain_across_commands_or_renew_itself(self):
+        p = self.planner
+        key = (3,1.,((4.,0.),1),.05,0)
+        p.dispatched = (Mock(key=key),1.,(.5,.36),dict(target_xy=[5.13,3.92]))
+        self.assertIsNone(p.local_guide(key,1.1))
+        p.tracking = True
+        self.assertEqual(p.local_guide(key,1.4)[1],1.5)
+        for index,value in enumerate([4,1.2,((4.,0.),2),.1,1]):
+            other = list(key)
+            other[index] = value
+            self.assertIsNone(p.local_guide(tuple(other),1.4))
+        p.sent(dict(reason='local_arc_checked',tracking_started=1.4))
+        self.assertIsNone(p.local_guide(key,1.5))
+        p.invalidate()
+        self.assertIsNone(p.local_guide(key,1.42))
+
+    def test_local_packet_requires_grid_sweep_and_fresh_input(self):
+        from control.plan_link import plan_packet
+        e = self.engine
+        e.set_direction([1,0,0],1.,command=('kbd',1))
+        e.zone_press = .98
+        e.voxel_clock.deadline = e.pose_clock.deadline = 1.45
+        e.scan.clock.observe(10.,'odom',1.)
+        snap = dict(reason='local_arc_checked',valid=True,start_clearance_override=False,
+            ground_fit=dict(state='connected'),start_evidence='ground_candidate',
+            arc_grid_clear=True,tracking_started=1.,guide_until=1.24,deskewed_stamp=10.,
+            pursuit=dict(selected='slow'),candidate=[.2,0.],
+            sweep=dict(state='clear',first_block=None,requested_candidate=[.2,0.]))
+        packet = plan_packet(e,snap,1.,None)
+        self.assertTrue(packet['local_only'])
+        self.assertEqual(packet['deadline'],1.24)
+        self.assertEqual(plan_packet(e,dict(snap,guide_until=1.5),1.,None)['deadline'],1.30)
+        for change in (dict(arc_grid_clear=False),dict(candidate=[.3,0.]),
+                dict(sweep=dict(snap['sweep'],state='blocked')),dict(tracking_started=.9),
+                dict(guide_until=1.),dict(deskewed_stamp=9.),dict(start_evidence='obstacle')):
+            self.assertNotIn('twist',plan_packet(e,dict(snap,**change),1.,None))
 
 
 class ReplanWaitTests(unittest.TestCase):

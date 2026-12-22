@@ -3,6 +3,11 @@ import math
 import threading
 import time
 
+if __package__:
+    from .plan_link import MAX_AGE
+else:
+    from plan_link import MAX_AGE
+
 
 class ModeUnconfirmed(RuntimeError):
     """Read-only mode query failed, before any attempt at API ownership."""
@@ -160,7 +165,7 @@ class FactoryVelocityClient:
         """Only renew an unexpired, actively owned avoidance session."""
         now = self.clock()
         if (not self.armed or not self.api_owned or now >= self.arm_deadline
-                or not now < deadline <= now + .35):
+                or not now < deadline <= now + MAX_AGE):
             raise RuntimeError('planner_lease_expired')
         self.arm_deadline = deadline
 

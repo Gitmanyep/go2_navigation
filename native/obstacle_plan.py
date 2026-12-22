@@ -14,6 +14,7 @@ import numpy as np
 from scipy.ndimage import distance_transform_edt, binary_dilation, label, maximum_filter
 from scipy.spatial.transform import Rotation
 from navigation.core import integrate_twist
+from control.plan_link import LOCAL_MAX_FORWARD, MAX_AGE
 from native.deskewed import Deskewed
 from native.pure_pursuit import select_arc
 from native.footprint_sweep import check_sweep, initial_body_overlap
@@ -341,7 +342,7 @@ def settings_check(s):
         value = s.setdefault(key,default)
         if type(value) not in (float,int) or not 0 <= value <= 2.:
             raise ValueError('invalid_setting:'+key)
-    for name in ('ground_refine_motion_priority','history_ground_review'):
+    for name in ('ground_refine_motion_priority','history_ground_review','rolling_direction_goal'):
         if type(s.setdefault(name, False)) is not bool:
             raise ValueError('invalid_setting:'+name)
     if type(s.setdefault('auto_floor', False)) is not bool:
@@ -649,7 +650,27 @@ class RoutePlanner:
         if self.notify is not None:
             self.pending.add_done_callback(self.notify)
 
+    def local_guide(self, key, now):
+        # Only the pursuit point survives. Never reuse a collision verdict
+        # or steer on the basis of a previous A+B, map reset or key press.
+        if not self.tracking or self.dispatched is None:
+            return None
+        ref, started, _, pursuit = self.dispatched
+        if not 0 <= now-started < MAX_AGE or 'target_xy' not in pursuit:
+            return None
+        same = ref.key == key
+        if not same:
+            # A rolling target can advance without a new key press.
+            _, old_command = ref.key[2]
+            if (old_command is None or old_command != key[2][1]
+                    or ref.key[:2] != key[:2] or ref.key[3:] != key[3:]):
+                return None
+        return np.asarray(pursuit['target_xy'],float), started+MAX_AGE
+
     def sent(self, snap):
+        if snap.get('reason') == 'local_arc_checked':
+            # Never feed a local-only decision back into its own horizon.
+            return
         if self.reference is None or not snap.get('route_reused'):
             self.dispatched = None
             return
@@ -802,6 +823,7 @@ class ObstaclePreview:
         self.latch_direction_goal = latch_direction_goal
         self.direction_target = None
         self.direction_command = None
+        self.direction_axis = None
         self.voxel_clock = StreamLease(timeout=self.s['input_timeout_s'])
         self.scan = (Deskewed(self.s,StreamLease(self.s['deskewed_timeout_s']))
                      if self.s.get('topics',{}).get('deskewed') else None)
@@ -1128,6 +1150,18 @@ class ObstaclePreview:
             self.direction_target = None
         self.direction = (unit, receipt_mono+self.s['direction_timeout_s'])
 
+    def direction_waypoint(self, position, axis, tracking):
+        # Lock the initial world bearing. Advance in steps so that worker
+        # requests stay stable between rolls, including while turning.
+        distance = self.s['goal_distance_m']
+        if self.direction_target is None:
+            self.direction_axis = axis.copy()
+            self.direction_target = position + distance*self.direction_axis
+        elif (tracking and self.s['rolling_direction_goal'] and self.direction_axis is not None
+              and np.dot(self.direction_target-position,self.direction_axis) <= distance*.5):
+            self.direction_target = position + distance*self.direction_axis
+        return self.direction_target
+
     def navigation_task(self, now, reason):
         """World goal owned by the input command, independent of A+B leases."""
         if self.direction is None:
@@ -1362,6 +1396,43 @@ class ObstaclePreview:
             self._reject_cloud(exc)
             return False
 
+    def _local_refresh(self, out, guide, position, yaw, origin, grid, xy, inside,
+                       voxel_obstacles, hazards):
+        # The old lookahead point is guidance only. Each candidate needs a centre
+        # check (including unknown/clearance) AND a full factory-voxel sweep.
+        target,until = guide
+        res = self.s['grid_resolution_m']
+        if np.linalg.norm(target-position) <= res:
+            return
+        cfg = dict(self.s,candidate_max_speed_mps=min(LOCAL_MAX_FORWARD,self.s['candidate_max_speed_mps']))
+        def centre(v,w):
+            return arc_block(grid,origin,res,position,yaw,v,w,cfg['sweep_horizon_s'])
+        def evaluate(v,w,error):
+            return check_sweep(cfg,position,yaw,v,w,error,self.voxel_size,
+                xy=xy,inside=inside,voxel_obstacles=voxel_obstacles)
+        before = time.monotonic()
+        sweep,visual,pursuit = select_arc(cfg,[position,target],position,yaw,hazards,
+            evaluate,voxel_size=self.voxel_size,centre_block=centre)
+        out['pursuit'] = pursuit
+        review = out['route_review']
+        review['local_ms'] = round((time.monotonic()-before)*1000,3)
+        if sweep['state'] == 'no_progress':
+            review['wait'] = 'no_local_arc'
+            return
+        sweep['compute_ms'] = review['local_ms']
+        out.update(sweep=sweep,sweep_visual=visual)
+        if sweep['state'] != 'clear' or sweep['first_block'] is not None:
+            out['reason'] = 'sweep_'+sweep['state']
+            return
+        v,w = sweep['requested_candidate']
+        review.update(wait='local_refresh',arc_travel_m=v*cfg['sweep_horizon_s'])
+        out.update(reason='local_arc_checked',candidate=[v,w],arc_grid_clear=True,
+                   guide_until=until,goal_selection='local_arc')
+        # Draw only the checked segment, never the unverified line to the lookahead point.
+        out['path'] = [list(integrate_twist(position,yaw,v,w,t)[0])+
+            [self.floor_z+self.voxel_size*.5+.04] for t in np.linspace(0,cfg['sweep_horizon_s'],9)]
+        out['planned_distance_m'] = v*cfg['sweep_horizon_s']
+
     def _start_review_cells(self):
         """A+B candidates before applying the whole-cell circle and clearance."""
         if (not self.scan or not self.remote_start or self.zone_press is None
@@ -1582,9 +1653,10 @@ class ObstaclePreview:
             if self.latch_direction_goal:
                 # The keypad repeats a body-relative vector. Reprojecting it on
                 # every turn would keep a side target perpetually to one side.
-                if self.direction_target is None:
-                    self.direction_target = target.copy()
-                target = self.direction_target
+                target = self.direction_waypoint(pos[:2],axis/norm,
+                    planner is not None and planner.tracking and self.zone_press is not None
+                    and self.zone_error is None)
+                out['rolling_direction_goal'] = self.s['rolling_direction_goal']
                 out['direction_target'] = target.tolist()
                 if self.direction_command is not None:
                     out['command_id'] = self.direction_command[1]
@@ -1639,13 +1711,33 @@ class ObstaclePreview:
             elif 'cell' in reuse:
                 reuse['evidence'] = evidence(reuse['cell'])
             if planner.failure is not None:
-                reuse['reason'] = 'search_failed'
-                out.update(planner.failure['fields'],reason=planner.failure['reason'])
-                return out
+                reuse['reason'] = planner.failure['reason']
+                if reuse['reason'] not in ('planning_timeout','no_reachable_forward_goal',
+                                            'no_collision_free_route'):
+                    out.update(planner.failure['fields'],reason=reuse['reason'])
+                    return out
+                # A no-route verdict requires zero while we retry. Never use
+                # a local proposal to override it.
+                if reuse['reason'] != 'planning_timeout':
+                    if planner.tracking:
+                        planner.request(request)
+                        out.update(reason='route_pending',route_retry=reuse['reason'])
+                    else:
+                        out.update(planner.failure['fields'],reason=reuse['reason'])
+                    return out
             planner.request(request)
             out['reason'] = 'route_pending'
             if ref is not None and len(ref.cells)<2:
                 out['reason'] = 'route_only_or_at_goal'
+                return out
+            guide = planner.local_guide(key,mono)
+            if (guide is not None and self.ground_fit['state']=='connected'
+                    and out['start_evidence'] in ('assumed_start','ground_candidate')
+                    and reuse['reason'] in ('no_matching_reference','diagonal_blocked',
+                                            'cell_blocked','goal_no_ground','planning_timeout')):
+                out['tracking_started'] = mono
+                self._local_refresh(out,guide,pos[:2],yaw,origin,grid,xy,inside,
+                                    voxel_obstacles,xy[obstacle | uncertain])
                 return out
             prior = planner.transition(key,mono,start,origin,res,grid,ground,pos[:2],yaw,self.s,reuse)
             if 'arc_cell' in reuse:
@@ -1715,7 +1807,10 @@ class ObstaclePreview:
                         _,tracking_started,twist,pursuit = last
                         sweep,visual = evaluate(*twist,pursuit['bearing_rad'])
                         out.update(tracking_rechecked=True,tracking_started=tracking_started)
-                    else:
+                    if (not out.get('tracking_rechecked') or
+                            (sweep['state']=='blocked' and sweep['first_block'] is not None
+                             and sweep['first_block']['sample_s']>0)):
+                        out['tracking_rechecked'] = False
                         sweep, visual, pursuit = select_arc(
                             self.s, path, pos[:2], yaw, xy[obstacle | uncertain], evaluate,
                             voxel_size=self.voxel_size)

@@ -35,6 +35,7 @@
   "route_direction_weight": 0.06,
   "sweep_horizon_s": 0.8,
   "goal_distance_m": 4.0,
+  "rolling_direction_goal": true,
   "candidate_max_speed_mps": 0.5,
   "candidate_max_yaw_rps": 0.8,
   "direction_timeout_s": 0.5,

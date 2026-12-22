@@ -44,13 +44,18 @@ def main():
     def press(event):
         code = event.keycode
         released = releasing.pop(code,None)
-        if code in held and (released is None or released == event.time):
+        # Clearing must work even if key-up was delivered to another window.
+        if (event.keysym.replace('KP_','') != '5' and code in held
+                and (released is None or released == event.time)):
             return
         held.add(code)
         select(event.keysym.replace('KP_',''))
-    def blur(_):
-        # Keep held keys suppressed across focus changes until real release.
-        select('5')
+    def close(_=None):
+        try:
+            if not rospy.is_shutdown():
+                select('5')
+        finally:
+            root.destroy()
 
     def select(value):
         nonlocal key,restart,command_id
@@ -65,7 +70,7 @@ def main():
     def send(periodic=True):
         nonlocal seq,restart
         if rospy.is_shutdown():
-            root.destroy()
+            if periodic:root.destroy()
             return
         seq+=1
         payload=dict(seq=seq,command_id=command_id,stamp_sec=rospy.Time.now().to_sec(),frame_id='body',kind='direction',
@@ -95,8 +100,10 @@ def main():
             root.after(100,send)
     root.bind('<KeyPress>',press)
     root.bind('<KeyRelease>',release)
-    root.bind('<FocusOut>',blur)
-    root.bind('<Escape>',lambda event:root.destroy())
+    # Focusing RViz leaves the operator's selected direction and heartbeat intact.
+    tk.Label(root,text='切换窗口保持方向 · 5 清除 · Esc 退出').pack()
+    root.protocol('WM_DELETE_WINDOW',close)
+    root.bind('<Escape>',close)
     root.after(0,send)
     root.mainloop()
 if __name__=='__main__':
