@@ -382,6 +382,7 @@ def main():
                 engine._break_review()
             if kind=='goal' or (kind=='direction' and engine.direction is not None):
                 engine.goal=engine.direction=None
+                engine.direction_command=engine.direction_target=None
         if kind in ('floor','goal','direction'):
             inputs.write(json.dumps(dict(kind=kind,mono=mono,error=error,floor_z=engine.floor_z,
                 command_id=command if not error else None,vector=vector if not error else None,
@@ -513,6 +514,10 @@ def main():
                             pressed_at is not None and 0 <= pressed_at <= requested_at <= time.monotonic()):
                         raise ValueError('invalid_handoff_timestamps')
                     if pressed_at != engine.zone_press:
+                        # Never carry a twist or in-flight route across A+B
+                        # sessions. The keypad task and odom target survive.
+                        planner.invalidate()
+                        previous_request=previous_deadline=None
                         engine.remote_start_zone(pressed_at)
                         centre=engine.start_zone_centre
                         inputs.write(json.dumps(dict(kind='start_zone',mono=time.monotonic(),
@@ -528,7 +533,8 @@ def main():
             if link:
                 packet=plan_packet(engine,snap,plan_start,last_input_error or engine.zone_error)
                 limiter=packet.get('limit')
-                # Do not grant or extend motion on the strength of a prefix.
+                snap['navigation_task']=engine.navigation_task(plan_start,snap['reason'])
+                # An arc check alone cannot grant or extend motion.
                 # The paired worker still checks the remote and original
                 # deadline independently, including while A* is running.
                 waiting_route=False
@@ -541,6 +547,7 @@ def main():
                         timings.write(json.dumps(dict(mono=computed,reason=packet['reason'],
                             command_id=snap.get('command_id'),permit='not_renewed',
                             requested_at=requested_at,route_review=snap['route_review'],
+                            navigation_task=snap['navigation_task'],
                             sweep=snap['sweep']['state'],route_worker_pending=bool(planner.pending),
                             previous_left_ms=remaining_ms(previous_deadline,computed)))+'\n')
                         continue
@@ -624,6 +631,7 @@ def main():
             if link:
                 deadline=packet.get('deadline')
                 timing.update(permit=packet['reason'],requested_at=requested_at,
+                              navigation_task=snap['navigation_task'],
                               pause_until=packet.get('pause_until'),
                               deadline_source=limiter,started=plan_start,
                               dispatch_ms=remaining_ms(sent,computed),
@@ -688,6 +696,11 @@ def main():
             if snap['pose']:
                 label.pose.position.x,label.pose.position.y,z=snap['pose']['position'];label.pose.position.z=z+.7
             label.text=control_status+'\n'+snap['ground_model'].upper()+' GROUND | '+snap['reason']+'   v %.2f   w %.2f'%tuple(snap['candidate'])
+            if link:
+                task=snap['navigation_task']
+                label.text+='\nTASK '+task['state']
+                if task.get('command_id') is not None:
+                    label.text+=' #'+str(task['command_id'])
             if snap['floor_source']=='searching':
                 label.text+='\nAUTO FLOOR %d/3 | Publish Point: manual'%snap['floor_confirmation_frames']
             elif snap['floor_z'] is not None:

@@ -147,7 +147,66 @@ class HandoffTests(unittest.TestCase):
         self.addCleanup(rx.close)
         rx.setblocking(False)
         self.controller = Handoff(self.client, rx, lambda:False)
+        self.addCleanup(self.controller.reader_pool.shutdown)
         authorize(self.controller.gate)
+
+    def test_startup_unknown_and_wrong_version_never_select_sport(self):
+        self.client.avoidance_enabled = None
+        c = Handoff(self.client,self.controller.link,lambda:False)
+        self.addCleanup(c.reader_pool.shutdown)
+        self.avoid.GetApiVersion.return_value = '1.0'
+        self.avoid.GetServerApiVersion.return_value = (0,'0.9')
+        self.assertEqual(self.client.backend,'avoidance_unconfirmed')
+        c.step()
+        self.assertIsNotNone(c.probe.exception(timeout=2))
+        c.step()
+        self.assertIsNotNone(c.avoidance_error)
+        self.assertIsNone(c.request_time())
+        self.avoid.UseRemoteCommandFromApi.assert_not_called()
+        self.avoid.Move.assert_not_called()
+        self.sport.Move.assert_not_called()
+
+    def test_avoidance_timeout_retries_in_manual_requires_new_gesture(self):
+        c = self.controller
+        self.avoid.SwitchGet.side_effect = TimeoutError()
+        self.plan(self.now)
+        c.step()
+        c.report()
+        state = json.loads(self.tx.recv(4096))
+        self.assertEqual((state['owner'],state['remote']),('MANUAL','avoidance_unconfirmed'))
+        self.assertFalse(self.client.api_owned)
+        self.assertIsNone(self.client.avoidance_enabled)
+        self.avoid.SwitchGet.side_effect = None
+        self.avoid.SwitchGet.return_value = (0,False)
+        self.now += 1.01
+        c.step()
+        self.assertIsNotNone(c.probe.exception(timeout=2))
+        c.step()
+        self.assertIsNotNone(c.avoidance_error)
+        self.avoid.SwitchGet.return_value = (0,True)
+        self.avoid.GetServerApiVersion.return_value = (0,'1.0')
+        self.avoid.GetApiVersion.return_value = '1.0'
+        self.now += 1.01
+        c.step()
+        c.observe(lowstate(1,0))
+        c.observe(lowstate(2,AB))
+        c.probe.result(timeout=2)
+        c.step()
+        self.assertIsNone(c.avoidance_error)
+        self.assertEqual(c.packet['started'],1.31)
+        c.observe(lowstate(3,0))
+        self.assertIsNone(c.request_time())
+        self.avoid.UseRemoteCommandFromApi.assert_not_called()
+        self.avoid.Move.assert_not_called()
+        self.sport.Move.assert_not_called()
+        for tick,keys in enumerate((0,AB,0),4):
+            self.now += .01
+            c.observe(lowstate(tick,keys))
+        self.assertEqual(c.request_time(),self.now)
+        self.plan(self.now,requested_at=self.now)
+        c.step()
+        self.assertTrue(self.client.api_owned)
+        self.avoid.Move.assert_called_with(.1,0.,0.)
 
     def plan(self, t, reason='ready', requested_at=1.3):
         data = dict(started=t, deadline=t+.25, reason=reason, twist=[.1, 0.],requested_at=requested_at)

@@ -146,7 +146,8 @@ def real_client(iface, emit=lambda *args, **kwargs: None, *, preview_on_mode_fai
     from unitree_sdk2py.go2.obstacles_avoid.obstacles_avoid_client import ObstaclesAvoidClient
     from unitree_sdk2py.core.channel import ChannelSubscriber
     from unitree_sdk2py.idl.unitree_go.msg.dds_ import SportModeState_
-    from factory_backend import FactoryVelocityClient, StateFeedback, ModeUnconfirmed, require_mcf
+    from factory_backend import (FactoryVelocityClient, StateFeedback, ModeUnconfirmed,
+                                 require_mcf, AvoidanceUnconfirmed, read_avoidance)
     ChannelFactoryInitialize(0,iface)
     switch=MotionSwitcherClient();switch.SetTimeout(1.);switch.Init()
     try:
@@ -161,13 +162,16 @@ def real_client(iface, emit=lambda *args, **kwargs: None, *, preview_on_mode_fai
     if version_code!=0 or server_version!=client.GetApiVersion():
         raise RuntimeError('Sport 服务版本未确认：%r %r'%(version_code,server_version))
     avoid=ObstaclesAvoidClient();avoid.SetTimeout(.3);avoid.Init()
-    avoid_code,enabled=avoid.SwitchGet()
-    if avoid_code!=0 or type(enabled) is not bool:
-        raise RuntimeError('原厂避障开关未确认：%r %r'%(avoid_code,enabled))
-    if enabled:
-        avoid_code,avoid_version=avoid.GetServerApiVersion()
-        if avoid_code!=0 or avoid_version!=avoid.GetApiVersion():
-            raise RuntimeError('原厂避障服务版本未确认：%r %r'%(avoid_code,avoid_version))
+    try:
+        enabled=read_avoidance(avoid,expected=True if preview_on_mode_failure else None,
+                               check_version=True)
+    except AvoidanceUnconfirmed as exc:
+        if not preview_on_mode_failure:
+            raise
+        # Only the planner can run in manual-only mode and retry. Unknown
+        # must never select the Sport velocity backend.
+        enabled=None
+        mode=dict(mode,avoidance_error=str(exc))
     feedback=StateFeedback()
     result=FactoryVelocityClient(client,avoid,enabled,feedback,switch.CheckMode,emit)
     subscriber=ChannelSubscriber('rt/sportmodestate',SportModeState_)

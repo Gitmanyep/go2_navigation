@@ -605,14 +605,6 @@ class Reference:
         return cells
 
 
-def prefix_covers_motion(report, position, required):
-    """Both the last usable centre and the first bad cell must be distant."""
-    return (report.get('reason') in ('cell_blocked','diagonal_blocked','goal_no_ground')
-            and 'prefix_end_xy' in report and 'cell_xy' in report
-            and math.dist(position,report['prefix_end_xy']) >= required
-            and math.dist(position,report['cell_xy']) >= required)
-
-
 def arc_block(grid, origin, res, position, yaw, speed, rate, horizon):
     """Extra waiting-only check on the current inflated route grid.
     Bound every centre between consecutive samples by half a step of travel.
@@ -680,21 +672,19 @@ class RoutePlanner:
             return None
         check = report['prior'] = {}
         full = ref.validated_suffix(start,origin,res,grid,ground,report=check)
-        if full is None:
-            # Only a same-command replan can bridge a distant change. Keep
-            # the lookahead, sweep travel and body extents ahead of the dog.
-            reach = max(pursuit['lookahead_m'],abs(twist[0])*settings['sweep_horizon_s'])
-            reach += (.5*math.hypot(settings['robot_length_m'],settings['robot_width_m'])
-                      + settings['collision_margin_m'] + (res+key[3])*math.sqrt(.5))
-            report['required_m'] = round(reach,3)
-            if not same or not prefix_covers_motion(check,position,reach):
-                report['wait'] = 'insufficient_clear_route'
-                return None
+        # A change elsewhere on this route invalidates the next plan, not
+        # necessarily the motion already in progress. Test that exact arc
+        # below; do not use pursuit lookahead as a stopping distance.
+        if full is None and (not same or check['reason'] not in
+                ('diagonal_blocked','cell_blocked','goal_no_ground')):
+            report['wait'] = 'route_mismatch'
+            return None
+        report['arc_travel_m'] = abs(twist[0])*settings['sweep_horizon_s']
         hit = arc_block(grid,origin,res,position,yaw,*twist,settings['sweep_horizon_s'])
         if hit is not None:
             report.update(wait='arc_blocked',arc_cell=hit)
             return None
-        report['wait'] = 'full_route' if full is not None else 'clear_prefix'
+        report['wait'] = 'full_route' if full is not None else 'current_arc'
         return (*twist,pursuit['bearing_rad'])
 
     def invalidate(self):
@@ -1071,6 +1061,7 @@ class ObstaclePreview:
         self.floor_pose = self.pose['position'].copy() if self.pose else None
         self.area_centre = np.asarray(xy, float).copy()
         self.goal = self.direction = None
+        self.direction_target = self.direction_command = None
         self._reset_evidence(mono)
         self.last_error = 'waiting_for_voxels_after_area_reset'
 
@@ -1114,6 +1105,7 @@ class ObstaclePreview:
         if frame != self.s['fixed_frame'] or xy.shape != (2,) or not np.isfinite(xy).all():
             raise ValueError('goal_frame_or_value_invalid')
         self.goal, self.direction = xy.copy(), None
+        self.direction_target = self.direction_command = None
 
     def set_direction(self, vector, receipt_mono, *, command=None):
         v = np.asarray(vector, float)
@@ -1129,10 +1121,28 @@ class ObstaclePreview:
             return
         self.goal = None
         unit = v[:2]/np.linalg.norm(v[:2])
-        if (self.direction is None or receipt_mono > self.direction[1]
+        # A heartbeat can restore input freshness but must not silently
+        # re-anchor the same keypad task after the robot has turned.
+        if (self.direction is None or (command is None and receipt_mono > self.direction[1])
                 or not np.array_equal(unit, self.direction[0])):
             self.direction_target = None
         self.direction = (unit, receipt_mono+self.s['direction_timeout_s'])
+
+    def navigation_task(self, now, reason):
+        """World goal owned by the input command, independent of A+B leases."""
+        if self.direction is None:
+            return dict(state='IDLE')
+        if now > self.direction[1]:
+            state = 'INPUT_STALE'
+        elif self.direction_target is None:
+            state = 'WAITING_FOR_TARGET'
+        elif reason == 'direction_goal_reached':
+            state = 'REACHED'
+        else:
+            state = 'ACTIVE'
+        return dict(state=state,
+                    command_id=self.direction_command[1] if self.direction_command else None,
+                    target_xy=list(map(float,self.direction_target)) if self.direction_target is not None else None)
 
     def _window_motion(self, p, jump, mono):
         moved = self.floor_pose is not None and np.linalg.norm(p-self.floor_pose) > .25

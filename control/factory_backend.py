@@ -8,6 +8,29 @@ class ModeUnconfirmed(RuntimeError):
     """Read-only mode query failed, before any attempt at API ownership."""
 
 
+class AvoidanceUnconfirmed(RuntimeError):
+    """Only for read-only checks before acquisition. Never masks an RPC to move."""
+
+
+def read_avoidance(client, *, expected=None, check_version=False):
+    """Read switch and optionally API compatibility. Never toggle the switch."""
+    try:
+        code, enabled = client.SwitchGet()
+        if code!=0 or type(enabled) is not bool:
+            raise AvoidanceUnconfirmed('SwitchGet code=%r enabled=%r' % (code,enabled))
+        if expected is not None and enabled is not expected:
+            raise AvoidanceUnconfirmed('SwitchGet enabled=%r expected=%r' % (enabled,expected))
+        if check_version and enabled:
+            code, version = client.GetServerApiVersion()
+            if code!=0 or not version or version!=client.GetApiVersion():
+                raise AvoidanceUnconfirmed('avoidance API code=%r version=%r' % (code,version))
+    except AvoidanceUnconfirmed:
+        raise
+    except Exception as exc:
+        raise AvoidanceUnconfirmed('avoidance query failed: '+type(exc).__name__) from exc
+    return enabled
+
+
 def require_mcf(check):
     try:
         code, mode = check()
@@ -77,6 +100,8 @@ class FactoryVelocityClient:
 
     @property
     def backend(self):
+        if self.avoidance_enabled is None:
+            return 'avoidance_unconfirmed'
         return 'obstacles_avoid' if self.avoidance_enabled else 'sport'
 
     def _result(self, operation, code, reply_expected=True):
@@ -95,9 +120,9 @@ class FactoryVelocityClient:
             raise RuntimeError('已有接管，先停止并交还')
         self.feedback.require_test_height()
         require_mcf(self.check_mode)
-        code, enabled = self.avoidance.SwitchGet()
-        if code != 0 or type(enabled) is not bool or enabled != self.avoidance_enabled:
-            raise RuntimeError('原厂避障状态已改变或查询失败，请重新打开面板')
+        if self.avoidance_enabled is None:
+            raise AvoidanceUnconfirmed('avoidance not yet confirmed')
+        read_avoidance(self.avoidance,expected=self.avoidance_enabled)
         if self.avoidance_enabled:
             # Mode and switch queries may have blocked while the operator cancelled.
             if permit is not None and not permit():
@@ -140,6 +165,8 @@ class FactoryVelocityClient:
         self.arm_deadline = deadline
 
     def Move(self, vx, vy, vyaw):
+        if self.avoidance_enabled is None:
+            raise RuntimeError('avoidance not yet confirmed')
         values = (float(vx), float(vy), float(vyaw))
         if not all(math.isfinite(x) for x in values):
             raise ValueError('速度必须为有限值')

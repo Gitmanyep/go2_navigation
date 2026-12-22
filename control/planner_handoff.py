@@ -1,5 +1,6 @@
 """Explicit live worker. Only the paired launcher can supply a planner socket."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import fcntl
 import json
 import os
@@ -10,7 +11,7 @@ import socket
 import threading
 import time
 
-from factory_backend import ModeUnconfirmed
+from factory_backend import ModeUnconfirmed, AvoidanceUnconfirmed, read_avoidance
 from manual_panel import real_client
 from plan_link import checked_twist, MAX_AGE, PAUSE_REASONS
 from remote_handoff_preview import REMOTE_TOPIC, RemoteHandoff
@@ -77,11 +78,44 @@ class Handoff:
         self.active_limit = None
         self.pause = None
         self.resumed = None
+        self.avoidance_error = None if client.avoidance_enabled is True else 'awaiting_avoidance_check'
+        self.probe = None
+        self.next_probe = 0.
+        self.reader_pool = ThreadPoolExecutor(max_workers=1,thread_name_prefix='avoidance')
+
+    def retry_avoidance(self):
+        """Manual only. Keep draining planner packets while a read is pending."""
+        if self.client.armed or self.client.api_owned or self.active_request is not None:
+            raise RuntimeError('cannot probe during ownership')
+        if self.probe is None:
+            if time.monotonic() >= self.next_probe:
+                self.probe = self.reader_pool.submit(read_avoidance,self.client.avoidance,
+                                                     expected=True,check_version=True)
+            return
+        if not self.probe.done():
+            return
+        future,self.probe = self.probe,None
+        try:
+            future.result()
+        except AvoidanceUnconfirmed as exc:
+            self.avoidance_error = str(exc)
+            self.next_probe = time.monotonic()+1.
+            return
+        # Never use a gesture made while the query was pending. Require
+        # fresh neutral input followed by a new A+B and normal arm checks.
+        with self.lock:
+            self.gate.cancel('waiting_for_remote')
+            self.client.avoidance_enabled = True
+            self.avoidance_error = None
+        # Keep the replay watermark. No old request may authorize a new gesture.
+        self.packet = dict(started=self.packet.get('started',-1))
 
     def observe(self, msg):
         # Never wait for an SDK RPC in the DDS callback. A short press remains
         # latched as a cancellation even if released between control cycles.
         with self.lock:
+            if self.avoidance_error is not None:
+                return
             was_requested = self.gate.tracking_requested
             self.gate.observe_lowstate(msg, time.monotonic())
             if was_requested != self.gate.tracking_requested:
@@ -95,7 +129,7 @@ class Handoff:
     def request_time(self):
         with self.lock:
             self.gate.tick(time.monotonic())
-            if self.gate.tracking_requested and not self.shutdown():
+            if self.avoidance_error is None and self.gate.tracking_requested and not self.shutdown():
                 return self.gate.requested_at
             return None
 
@@ -221,6 +255,9 @@ class Handoff:
 
     def step(self):
         self.receive()
+        if self.avoidance_error is not None:
+            self.retry_avoidance()
+            return
         request = self.request_time()
         if request is None:
             if self.client.armed or self.client.api_owned:
@@ -259,6 +296,15 @@ class Handoff:
                 return
             try:
                 self.client.arm(permit=lambda: self.permit_acquisition(request))
+            except AvoidanceUnconfirmed as exc:
+                if self.client.armed or self.client.api_owned:
+                    raise
+                self.avoidance_error = str(exc)
+                self.client.avoidance_enabled = None
+                self.cancel('avoidance_unconfirmed')
+                self.stop_detail['avoidance_error'] = self.avoidance_error
+                self.next_probe = time.monotonic()+1.
+                return
             except ModeUnconfirmed as exc:
                 if self.client.armed or self.client.api_owned:
                     raise
@@ -337,17 +383,21 @@ class Handoff:
             requested_at = self.gate.requested_at
             if not self.client.armed and self.gate.tracking_requested:
                 reason = 'waiting_for_plan'
+        if self.avoidance_error is not None:
+            reason = 'avoidance_unconfirmed'
         plan = self.packet.get('reason', 'waiting_for_plan')
         if plan == 'ready' and checked_twist(self.packet, time.monotonic()) is None:
             plan = 'plan_expired'
         phase = ('PAUSED' if self.pause is not None else
                  'TRACKING' if state=='PLANNER' else 'MANUAL')
-        status = (state, reason, plan, pressed_at, requested_at,phase)
+        status = (state, reason, plan, pressed_at, requested_at,phase,self.avoidance_error)
         if status != self.last_status or self.stop_detail is not None or self.resumed is not None:
             self.last_status = status
             record = dict(monotonic=time.monotonic(), owner=state, remote=reason,
                           plan=plan, pressed_at=pressed_at, requested_at=requested_at)
             record['phase'] = phase
+            if self.avoidance_error is not None:
+                record['avoidance_error'] = self.avoidance_error[:180]
             if self.pause is not None:
                 record['pause'] = self.pause
             if self.resumed is not None:
@@ -388,7 +438,10 @@ class Handoff:
                     with self.lock:
                         self._notify = None
         finally:
-            self.cancel('worker_exit')
+            try:
+                self.cancel('worker_exit')
+            finally:
+                self.reader_pool.shutdown(wait=True)
 
 
 def main():
@@ -417,8 +470,6 @@ def main():
                     pass
 
         client, mode = real_client(args.iface, log_sdk, preview_on_mode_failure=True)
-        if not client.avoidance_enabled:
-            raise RuntimeError('factory_avoidance_required')
         from unitree_sdk2py.core.channel import ChannelSubscriber
         from unitree_sdk2py.idl.unitree_go.msg.dds_ import LowState_
         control = Handoff(client, link, shutdown)

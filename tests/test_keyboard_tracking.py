@@ -3,7 +3,7 @@ from concurrent.futures import Future
 import json
 from pathlib import Path
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from control.plan_link import MAX_AGE, checked_twist
 from native.obstacle_plan import ObstaclePreview, Reference, RoutePlanner
@@ -25,6 +25,22 @@ class KeyboardTrackingTests(unittest.TestCase):
         self.assertIs(e.direction_target,target)
         e.set_direction([1,1,0],1.2,command=('kbd',2))
         self.assertIsNone(e.direction_target)
+
+    def test_task_retained_without_permission(self):
+        e = self.engine
+        e.set_direction([1,1,0],1.,command=('kbd',1))
+        target = (5.138898665451681,3.9268620275621657)
+        e.direction_target = target
+        e.remote_start = True
+        e.zone_press = 1.
+        e.remote_start_zone(None)
+        self.assertEqual(e.navigation_task(1.2,'preview_waiting_for_ab')['state'],'ACTIVE')
+        self.assertEqual(e.navigation_task(1.8,'direction_expired')['state'],'INPUT_STALE')
+        e.set_direction([1,1,0],1.81,command=('kbd',1))
+        self.assertIs(e.direction_target,target)
+        self.assertIsNone(e.zone_press)
+        e.set_direction([0,0,0],1.82,command=('kbd',2))
+        self.assertEqual(e.navigation_task(1.83,'waiting_for_goal'),dict(state='IDLE'))
 
     def test_clear_and_new_session(self):
         e = self.engine
@@ -76,15 +92,29 @@ class ReplanWaitTests(unittest.TestCase):
                        dict(input_deadline=1086.02)):
             self.assertFalse(can_wait_without_renewal(**dict(args,**change)),change)
 
-    def test_only_distant_grid_changes_can_use_prefix(self):
-        from native.obstacle_plan import prefix_covers_motion
-        # openfield_20261221_1849/017.zip at monotonic 584.384833742
+    @patch('native.obstacle_plan.arc_block',return_value=None)
+    def test_wait_checks_dispatched_arc_without_prefix_distance(self,arc):
+        planner = RoutePlanner(None)
+        planner.tracking = True
+        ref = Mock(started=1.,key=(0,1,2,.05))
+        ref.matches.return_value = True
+        def reject(*args,report):
+            report['reason'] = 'diagonal_blocked'
+        ref.validated_suffix.side_effect = reject
+        planner.dispatched = (ref,1.,(.5,.36),dict(bearing_rad=.2,lookahead_m=.7))
         xy = [4.605652332305908,1.0814967155456543]
-        review = dict(reason='diagonal_blocked',cell_xy=[7.15,1.05],prefix_end_xy=[7.15,.95])
-        self.assertTrue(prefix_covers_motion(review,xy,1.236))
-        self.assertFalse(prefix_covers_motion(review,xy,2.6))
-        self.assertFalse(prefix_covers_motion(review,xy,2.546))
-        for failure in ('at_route_end','start_off_route','route_outside_grid'):
-            self.assertFalse(prefix_covers_motion(dict(review,reason=failure),xy,1.236))
-        del review['prefix_end_xy']
-        self.assertFalse(prefix_covers_motion(review,xy,1.236))
+        def check(key,report):
+            return planner.transition(key,1.1,None,None,.1,None,None,xy,0.,
+                                      dict(sweep_horizon_s=.8),report)
+        report = {}
+        self.assertEqual(check(ref.key,report),(.5,.36,.2))
+        self.assertEqual(report['wait'],'current_arc')
+        self.assertAlmostEqual(report['arc_travel_m'],.4)
+        arc.assert_called_once_with(None,None,.1,xy,0.,.5,.36,.8)
+        self.assertIsNone(check((0,1,3,.05),{}))
+        arc.return_value = [62,53]
+        self.assertIsNone(check(ref.key,report))
+        self.assertEqual(report['wait'],'arc_blocked')
+        ref.matches.return_value = False
+        self.assertIsNone(check(ref.key,report))
+        self.assertEqual(report['wait'],'reference_expired_or_reset')
