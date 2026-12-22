@@ -1338,6 +1338,7 @@ class ObstaclePreview:
                    ground_coverage_ratio=ground_cells/area_cells if area_cells else None,
                    ground_obstacle_overlap_cells=int((ground & obstacle).sum()),
                    low_return_cells=int((inside & low).sum()),
+                   assumed_start_cells=int(assumed_start.sum()), unknown_cells=int((inside & (grid==-1)).sum()),
                    assumed_usable_cells=int(np.sum(grid==0)), blocked_cells=int(np.sum(grid>=50)), observed_obstacle_cells=int(np.sum(grid==100)), inflated_cells=int(np.sum(grid==50)),
                    footprint_inflation_m=margin)
         target = self.goal
