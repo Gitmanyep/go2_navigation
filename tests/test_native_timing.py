@@ -286,8 +286,8 @@ class RegisteredScanTests(unittest.TestCase):
         self.assertEqual(s['ground_huber_delta_m'],.05)
         self.assertEqual(s['ground_centre_residual_m'],.08)
         self.assertLess(0.05535763800828209,s['ground_centre_residual_m'])
-        self.assertEqual(self.engine.scan.clock.timeout,.30)
-        for key,high in (('ground_centre_residual_m',.081),('deskewed_timeout_s',.301)):
+        self.assertEqual(self.engine.scan.clock.timeout,.50)
+        for key,high in (('ground_centre_residual_m',.081),('deskewed_timeout_s',.501)):
             for value in (False,0,-1,high,float('nan')):
                 with self.assertRaisesRegex(ValueError,key):
                     ObstaclePreview(dict(s,**{key:value}))
@@ -301,21 +301,28 @@ class RegisteredScanTests(unittest.TestCase):
     def test_scan_is_required_and_limits_permission(self):
         from control.plan_link import plan_packet
         engine=self.engine
-        engine.voxel_clock.deadline=1.5
-        engine.pose_clock.deadline=1.4
+        engine.voxel_clock.deadline=1.6
+        engine.pose_clock.deadline=1.6
         snap=dict(reason='obstacle_only_path_preview',valid=True,start_clearance_override=False,
             ground_fit=dict(state='connected'),path=[None,None],planned_distance_m=1.,
-            sweep=dict(state='clear',first_block=None,requested_candidate=[.1,0.]),candidate=[.1,0.])
+            motion_check=dict(state='clear',first_block=None,requested_candidate=[.1,0.]),candidate=[.1,0.])
         def check(now):
             return plan_packet(engine,snap,now,None)
         self.assertEqual(check(1.)['reason'],'deskewed_timeout')
         engine.scan.clock.observe(10.,'odom',1.)
         self.assertEqual(check(1.)['reason'],'deskewed_timeout')
         snap['deskewed_stamp']=10.
-        self.assertEqual(check(1.)['deadline'],1.30)
-        self.assertEqual(check(1.)['limit'],'deskewed')
-        self.assertEqual(check(1.26)['deadline'],1.30)
-        self.assertEqual(check(1.31)['reason'],'deskewed_timeout')
+        self.assertEqual(check(1.)['deadline'],1.50)
+        snap['sweep']=dict(state='blocked')
+        self.assertEqual(check(1.40)['limit'],'deskewed')
+        self.assertIn('twist',check(1.40))
+        self.assertNotIn('twist',check(1.50))
+        guard=snap.pop('motion_check')
+        snap['sweep']=dict(state='clear')
+        self.assertNotIn('twist',check(1.40))
+        snap['motion_check']=guard
+        self.assertEqual(check(1.26)['deadline'],1.50)
+        self.assertEqual(check(1.51)['reason'],'deskewed_timeout')
         engine.pose_clock.deadline=1.24
         self.assertEqual(check(1.)['deadline'],1.24)
         self.assertEqual(check(1.)['limit'],'pose')

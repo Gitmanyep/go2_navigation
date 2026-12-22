@@ -109,7 +109,7 @@ class KeyboardTrackingTests(unittest.TestCase):
         p.invalidate()
         self.assertIsNone(p.local_guide(key,1.42))
 
-    def test_local_packet_requires_grid_sweep_and_fresh_input(self):
+    def test_local_packet_requires_grid_motion_check_and_fresh_input(self):
         from control.plan_link import plan_packet
         e = self.engine
         e.set_direction([1,0,0],1.,command=('kbd',1))
@@ -120,13 +120,13 @@ class KeyboardTrackingTests(unittest.TestCase):
             ground_fit=dict(state='connected'),start_evidence='ground_candidate',
             arc_grid_clear=True,tracking_started=1.,guide_until=1.24,deskewed_stamp=10.,
             pursuit=dict(selected='slow'),candidate=[.2,0.],
-            sweep=dict(state='clear',first_block=None,requested_candidate=[.2,0.]))
+            sweep=dict(state='blocked'),motion_check=dict(state='clear',first_block=None,requested_candidate=[.2,0.]))
         packet = plan_packet(e,snap,1.,None)
         self.assertTrue(packet['local_only'])
         self.assertEqual(packet['deadline'],1.24)
-        self.assertEqual(plan_packet(e,dict(snap,guide_until=1.5),1.,None)['deadline'],1.30)
+        self.assertEqual(plan_packet(e,dict(snap,guide_until=1.5),1.,None)['deadline'],1.45)
         for change in (dict(arc_grid_clear=False),dict(candidate=[.3,0.]),
-                dict(sweep=dict(snap['sweep'],state='blocked')),dict(tracking_started=.9),
+                dict(motion_check=dict(snap['motion_check'],state='blocked')),dict(tracking_started=.9),
                 dict(guide_until=1.),dict(deskewed_stamp=9.),dict(start_evidence='obstacle')):
             self.assertNotIn('twist',plan_packet(e,dict(snap,**change),1.,None))
 

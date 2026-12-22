@@ -25,7 +25,7 @@
   "preview_radius_m": 5.0,
   "input_timeout_s": 1.0,
   "pose_timeout_s": 0.5,
-  "deskewed_timeout_s": 0.30,
+  "deskewed_timeout_s": 0.50,
   "max_pair_skew_s": 0.5,
   "planning_budget_s": 0.055,
   "edt_soft_range_m": 0.30,

@@ -42,7 +42,7 @@ def plan_packet(engine, snap, started, input_error):
         # A pause carries no twist or renewable deadline. The receiver also
         # requires an existing, unexpired authorization for the same gesture.
         if (engine.direction is None or engine.scan is None or engine.zone_press is None
-                or snap.get('start_clearance_override') or snap['sweep']['state']!='not_checked'
+                or snap.get('start_clearance_override') or snap.get('motion_check') is not None
                 or (reason not in PAIR_WAIT and (not snap['valid']
                     or snap['ground_fit']['state']!='connected'
                     or snap.get('start_evidence') not in ('assumed_start','ground_candidate')))):
@@ -55,7 +55,7 @@ def plan_packet(engine, snap, started, input_error):
     local = reason == 'local_arc_checked'
     if not snap['valid'] or (not local and reason != 'obstacle_only_path_preview'):
         return packet
-    sweep = snap['sweep']
+    check = snap.get('motion_check')
     if local:
         # A fresh, checked arc can only bridge an ongoing A* refresh.
         # The expiry of the last full steering decision cannot slide.
@@ -69,13 +69,14 @@ def plan_packet(engine, snap, started, input_error):
     if (snap['start_clearance_override'] or snap['ground_fit']['state'] != 'connected'
             or (not local and (len(snap['path']) < 2 or
                 snap['planned_distance_m'] <= engine.s['grid_resolution_m']))
-            or sweep['state'] != 'clear' or sweep['first_block'] is not None
-            or sweep['requested_candidate'] != snap['candidate'] or not any(snap['candidate'])):
+            or not check or check['state'] != 'clear' or check['first_block'] is not None
+            or check['requested_candidate'] != snap['candidate'] or not any(snap['candidate'])):
         return dict(packet, reason='route_only_or_at_goal')
     limits = dict(plan=min(started,snap.get("tracking_started",started))+MAX_AGE,pose=engine.pose_clock.deadline,
                   voxel=engine.voxel_clock.deadline)
     scan = getattr(engine,'scan',None)
-    if (scan is None or not scan.clock.valid(started) or scan.clock.last is None
+    if (scan is None or not scan.clock.valid(started) or started >= scan.clock.deadline
+            or scan.clock.last is None
             or snap.get('deskewed_stamp') != scan.clock.last):
         return dict(packet,reason='deskewed_timeout')
     limits["deskewed"] = scan.clock.deadline

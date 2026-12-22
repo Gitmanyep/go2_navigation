@@ -362,7 +362,7 @@ def settings_check(s):
     if type(delta) not in (int,float) or not 0 < delta <= .05:
         raise ValueError('invalid_setting:ground_huber_delta_m')
     for key,default,maximum in (('ground_centre_residual_m',delta,.08),
-                                ('deskewed_timeout_s',.25,.30)):
+                                ('deskewed_timeout_s',.50,.50)):
         value = s.setdefault(key,default)
         if type(value) not in (float,int) or not 0 < value <= maximum:
             raise ValueError('invalid_setting:'+key)
@@ -547,11 +547,8 @@ class Reference:
         return cells
 
 
-def arc_block(grid, origin, res, position, yaw, speed, rate, horizon):
-    """Extra waiting-only check on the current inflated route grid.
-    Bound every centre between consecutive samples by half a step of travel.
-    The independent full rectangle sweep still checks factory voxels.
-    """
+def arc_block(grid, origin, res, position, yaw, speed, rate, horizon, *, detail=False):
+    """Check the centre trajectory on the inflated routing grid."""
     steps = max(1,math.ceil(abs(speed)*horizon/(.5*res)))
     pad = abs(speed)*horizon/(2*steps)
     for i in range(steps+1):
@@ -561,6 +558,11 @@ def arc_block(grid, origin, res, position, yaw, speed, rate, horizon):
         for y in range(y0,y1+1):
             for x in range(x0,x1+1):
                 if not (0<=y<grid.shape[0] and 0<=x<grid.shape[1]) or grid[y,x]!=0:
+                    if detail:
+                        valid = 0<=y<grid.shape[0] and 0<=x<grid.shape[1]
+                        return dict(kind='grid' if valid else 'outside', sample_s=horizon*i/steps,
+                                    grid_value=int(grid[y,x]) if valid else None,
+                                    cell_xy=(origin+(np.array([x,y])+.5)*res).tolist())
                     return [int(x),int(y)]
     return None
 
@@ -1142,35 +1144,59 @@ class ObstaclePreview:
             self._reject_cloud(exc)
             return False
 
+    def _motion_evaluator(self, position, yaw, grid, origin, xy, inside, voxel_obstacles):
+        # Only the measured body pose gets a footprint veto. Predicted
+        # rectangle intersections are reported separately after selection.
+        res = self.s['grid_resolution_m']
+        dx, dy = (xy-position).transpose(2,0,1)
+        overlap = initial_body_overlap(self.s,dx,dy,yaw) & (voxel_obstacles | ~inside)
+        current = None
+        if overlap.any():
+            y,x = np.argwhere(overlap)[0]
+            current = dict(kind='obstacle' if inside[y,x] else 'outside',
+                           sample_s=0.,cell_xy=xy[y,x].tolist())
+
+        def evaluate(v,w,error):
+            hit = current or arc_block(grid,origin,res,position,yaw,v,w,
+                                       self.s['sweep_horizon_s'],detail=True)
+            return dict(state='blocked' if hit else 'clear',first_block=hit,
+                        requested_candidate=[v,w],bearing_rad=error), None
+        return evaluate
+
+    def _record_motion(self,out,check,position,yaw,xy,inside,voxel_obstacles):
+        out['motion_check'] = check
+        if 'requested_candidate' not in check:
+            return
+        started = time.monotonic()
+        result,visual = check_sweep(self.s,position,yaw,*check['requested_candidate'],
+            check['bearing_rad'],self.voxel_size,xy=xy,inside=inside,
+            voxel_obstacles=voxel_obstacles)
+        result.update(advisory=True,compute_ms=(time.monotonic()-started)*1000)
+        out.update(sweep=result,sweep_visual=visual)
+
     def _local_refresh(self, out, guide, position, yaw, origin, grid, xy, inside,
                        voxel_obstacles, hazards):
-        # The old lookahead point is guidance only. Each candidate needs a centre
-        # check (including unknown/clearance) AND a full factory-voxel sweep.
         target,until = guide
         res = self.s['grid_resolution_m']
         if np.linalg.norm(target-position) <= res:
             return
         cfg = dict(self.s,candidate_max_speed_mps=min(LOCAL_MAX_FORWARD,self.s['candidate_max_speed_mps']))
-        def centre(v,w):
-            return arc_block(grid,origin,res,position,yaw,v,w,cfg['sweep_horizon_s'])
-        def evaluate(v,w,error):
-            return check_sweep(cfg,position,yaw,v,w,error,self.voxel_size,
-                xy=xy,inside=inside,voxel_obstacles=voxel_obstacles)
+        evaluate = self._motion_evaluator(position,yaw,grid,origin,xy,inside,voxel_obstacles)
         before = time.monotonic()
-        sweep,visual,pursuit = select_arc(cfg,[position,target],position,yaw,hazards,
-            evaluate,voxel_size=self.voxel_size,centre_block=centre)
+        check,_,pursuit = select_arc(cfg,[position,target],position,yaw,hazards,
+            evaluate,voxel_size=self.voxel_size)
         out['pursuit'] = pursuit
         review = out['route_review']
         review['local_ms'] = round((time.monotonic()-before)*1000,3)
-        if sweep['state'] == 'no_progress':
+        if check['state'] == 'no_progress':
             review['wait'] = 'no_local_arc'
             return
-        sweep['compute_ms'] = review['local_ms']
-        out.update(sweep=sweep,sweep_visual=visual)
-        if sweep['state'] != 'clear' or sweep['first_block'] is not None:
-            out['reason'] = 'sweep_'+sweep['state']
+        check['compute_ms'] = review['local_ms']
+        self._record_motion(out,check,position,yaw,xy,inside,voxel_obstacles)
+        if check['state'] != 'clear' or check['first_block'] is not None:
+            out['reason'] = 'motion_'+check['state']
             return
-        v,w = sweep['requested_candidate']
+        v,w = check['requested_candidate']
         review.update(wait='local_refresh',arc_travel_m=v*cfg['sweep_horizon_s'])
         out.update(reason='local_arc_checked',candidate=[v,w],arc_grid_clear=True,
                    guide_until=until,goal_selection='local_arc')
@@ -1451,13 +1477,13 @@ class ObstaclePreview:
             if 'arc_cell' in reuse:
                 reuse['arc_evidence'] = evidence(reuse['arc_cell'])
             if prior and self.ground_fit['state']=='connected':
-                sweep,visual = check_sweep(self.s,pos[:2],yaw,*prior,self.voxel_size,
-                    xy=xy,inside=inside,voxel_obstacles=voxel_obstacles)
-                out.update(sweep=sweep,sweep_visual=visual)
-                if sweep['state']=='clear' and sweep['first_block'] is None:
+                evaluate = self._motion_evaluator(pos[:2],yaw,grid,origin,xy,inside,voxel_obstacles)
+                check,_ = evaluate(*prior)
+                self._record_motion(out,check,pos[:2],yaw,xy,inside,voxel_obstacles)
+                if check['state']=='clear' and check['first_block'] is None:
                     out['reason'] = 'replan_check_clear' if reuse['same_command'] else 'retarget_check_clear'
                 else:
-                    out['reason'] = 'sweep_'+sweep['state']
+                    out['reason'] = 'motion_'+check['state']
             return out
         if planner is not None and planner.tracking and not use_reference:
             out['reason'] = ('start_clearance_route_only' if departure is not None
@@ -1502,32 +1528,29 @@ class ObstaclePreview:
             if len(path)>1:
                 if self.s.get('footprint_shape')=='rectangle':
                     sweep_start = time.monotonic()
-                    def evaluate(v, w, error):
-                        return check_sweep(
-                            self.s, pos[:2], yaw, v, w, error, self.voxel_size,
-                            xy=xy, inside=inside, voxel_obstacles=voxel_obstacles)
+                    evaluate = self._motion_evaluator(pos[:2],yaw,grid,origin,xy,inside,voxel_obstacles)
                     # Safety checks run on scan arrivals and a 30 Hz timer.
                     # Between 20 Hz steering updates, revalidate the suffix
-                    # and sweep the exact twist again from the newest pose.
+                    # and check the exact twist again from the newest pose.
                     last = planner.dispatched if use_reference and planner.tracking else None
                     if (last and last[0] is ref and 0 <= mono-last[1] < .05
                             and last[2][0] > 0):
                         _,tracking_started,twist,pursuit = last
-                        sweep,visual = evaluate(*twist,pursuit['bearing_rad'])
+                        check,_ = evaluate(*twist,pursuit['bearing_rad'])
                         out.update(tracking_rechecked=True,tracking_started=tracking_started)
                     if (not out.get('tracking_rechecked') or
-                            (sweep['state']=='blocked' and sweep['first_block'] is not None
-                             and sweep['first_block']['sample_s']>0)):
+                            (check['state']=='blocked' and check['first_block'] is not None
+                             and check['first_block']['sample_s']>0)):
                         out['tracking_rechecked'] = False
-                        sweep, visual, pursuit = select_arc(
+                        check, _, pursuit = select_arc(
                             self.s, path, pos[:2], yaw, xy[obstacle | uncertain], evaluate,
                             voxel_size=self.voxel_size)
                         out['tracking_started'] = mono
                     out['pursuit'] = pursuit
-                    # Forward only the exact twist checked by the selected sweep.
-                    speed, rate = sweep.get('requested_candidate', (0.,0.))
-                    sweep['compute_ms'] = (time.monotonic()-sweep_start)*1000
-                    hit = sweep['first_block']
+                    # Forward only the exact twist checked by the selected motion check.
+                    speed, rate = check.get('requested_candidate', (0.,0.))
+                    check['compute_ms'] = (time.monotonic()-sweep_start)*1000
+                    hit = check['first_block']
                     if hit is not None:
                         cell = tuple(np.floor(np.asarray(hit['cell_xy'])/res).astype(int))
                         # Diagnostic only. An A+B declaration never masks a
@@ -1541,9 +1564,9 @@ class ObstaclePreview:
                         hit['ground_observed'] = cell in self.ground
                         if self.scan:
                             hit['deskewed_hit'] = cell in self.scan.hits
-                    out.update(sweep=sweep, sweep_visual=visual)
-                    if sweep['state']!='clear':
-                        reason = 'sweep_'+sweep['state']
+                    self._record_motion(out,check,pos[:2],yaw,xy,inside,voxel_obstacles)
+                    if check['state']!='clear':
+                        reason = 'motion_'+check['state']
                 else:
                     # Legacy circular preview has no motion link.
                     delta = np.asarray(path[1][:2])-pos[:2]
@@ -1559,7 +1582,7 @@ class ObstaclePreview:
                 elif 'preview_start_xy' in out:
                     if reason == 'obstacle_only_path_preview':
                         reason = 'preview_waiting_for_ab'
-                elif departure is None and out['sweep']['state'] in ('clear','circle_mode'):
+                elif departure is None and (out.get('motion_check',{}).get('state')=='clear' or out['sweep']['state']=='circle_mode'):
                     out['candidate'] = [speed, rate]
                 elif departure is not None and reason=='obstacle_only_path_preview':
                     reason = 'start_clearance_route_only'

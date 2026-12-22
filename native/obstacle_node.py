@@ -518,6 +518,7 @@ def main():
                             command_id=snap.get('command_id'),permit='not_renewed',
                             requested_at=requested_at,route_review=snap['route_review'],
                             navigation_task=snap['navigation_task'],
+                            motion_check=snap.get('motion_check'),
                             sweep=snap['sweep']['state'],route_worker_pending=bool(planner.pending),
                             previous_left_ms=remaining_ms(previous_deadline,computed)))+'\n')
                         continue
@@ -707,11 +708,11 @@ def main():
                     label.text+='\nLOCAL GOAL | requested cell: '+snap['requested_goal_evidence']
             sweep=snap['sweep']
             if 'mode' in sweep:
-                label.text+='\nSweep %s | %s'%(sweep['mode'],sweep['state'])
+                label.text+='\nRect advisory %s | %s'%(sweep['mode'],sweep['state'])
                 if sweep['first_block']:
                     hit=failure['first_block']
                     zone={None:'OFF',True:'IN',False:'OUT'}[hit['whole_cell_in_zone']]
-                    label.text+=' | %s %.2fm | Zone %s | ROUTE ONLY'%(
+                    label.text+=' | %s %.2fm | Zone %s'%(
                         hit['kind'],hit['robot_distance_m'],zone)
             pubs['label'].publish(label)
             goal=Marker(header=header,ns='obstacle_preview_goal',type=Marker.SPHERE)
