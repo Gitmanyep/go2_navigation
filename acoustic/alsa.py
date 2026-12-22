@@ -20,6 +20,7 @@ def library():
     lib.snd_pcm_hw_params_free.argtypes = [ptr]
     lib.snd_pcm_hw_params_free.restype = None
     lib.snd_pcm_set_params.argtypes = [ptr, integer, integer, uint, uint, integer, uint]
+    lib.snd_pcm_start.argtypes = [ptr]
     lib.snd_pcm_readi.argtypes = [ptr, ptr, c.c_ulong]
     lib.snd_pcm_readi.restype = c.c_long
     lib.snd_pcm_delay.argtypes = [ptr, c.POINTER(c.c_long)]
@@ -86,6 +87,9 @@ def capture(device, rate, hop):
         check(lib.snd_pcm_set_params(pcm, code, 3, N_CHANNELS, rate, 0, 200000))
         print('ALSA', device, name, rate, N_CHANNELS, flush=True)
         data = np.empty((hop * factor, N_CHANNELS, width), dtype=np.uint8)
+        # snd_pcm_set_params can set start_threshold to the entire buffer
+        # (3200 frames on TAMAGO). An 800-frame read won't trigger capture.
+        check(lib.snd_pcm_start(pcm))
         while True:
             count = check(lib.snd_pcm_readi(pcm, data.ctypes.data, len(data)))
             read_at = time.monotonic()
