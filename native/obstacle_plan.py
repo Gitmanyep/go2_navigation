@@ -933,6 +933,19 @@ class ObstaclePreview:
             self.direction_target = None
         self.direction = (unit, receipt_mono+self.s['direction_timeout_s'])
 
+    def set_tamago_target(self, bearing):
+        """The acoustic filter owns the odom waypoint and the original expiry."""
+        self.goal = self.direction = self.direction_target = self.direction_command = None
+        self.direction_axis = None  # only the acoustic filter may roll this waypoint
+        if bearing.target is None:
+            return
+        if not (self.remote_start and self.latch_direction_goal and bearing.confirmed_at is not None):
+            raise ValueError('exclusive_live_tamago_required')
+        deadline = min(bearing.deadline, bearing.stamp + self.s['direction_timeout_s'])
+        self.direction = (bearing.body[:2].copy(), deadline)
+        self.direction_target = bearing.target.copy()
+        self.direction_command = ('tamago', bearing.version)
+
     def direction_waypoint(self, position, axis, tracking):
         # Lock the initial world bearing. Advance in steps so that worker
         # requests stay stable between rolls, including while turning.

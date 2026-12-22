@@ -170,6 +170,9 @@ def run(args, sock, settings):
     from visualization_msgs.msg import MarkerArray
     rotation = json.loads(args.mic_rotation_file.read_text()) if args.mic_rotation_file else None
     app = Preview(settings, rotation)
+    if args.tamago_fd is not None:
+        from native.tamago import TamagoBearing
+        app.sound = TamagoBearing(settings['goal_distance_m'], args.tamago_fd)
     name = 'go2_acoustic_preview'
     if args.ros2:
         import rclpy
@@ -206,7 +209,7 @@ def run(args, sock, settings):
                                      ('metadata','/go2/native/status',String,1),
                                      ('voxel',topics['cloud'],PointCloud2,1),
                                      ('scan',topics['deskewed'],PointCloud2,4)]]
-    print('ACOUSTIC PREVIEW ONLY',sock.getsockname(),'peer',args.peer,flush=True)
+    print('ACOUSTIC PREVIEW ONLY', 'TAMAGO' if sock is None else sock.getsockname(), flush=True)
     # Keep taking sensor input while a voxel fit occupies the planner.
     if args.ros2:
         executor = rclpy.executors.SingleThreadedExecutor()
@@ -232,7 +235,10 @@ def run(args, sock, settings):
                     continue
                 due = time.monotonic()+.05
                 app.consume()
-                app.sound.poll(sock,args.peer)
+                if sock is None:
+                    app.sound.drain()
+                else:
+                    app.sound.poll(sock,args.peer)
                 snap, status = app.plan()
                 header = Header(frame_id=snap['frame'],stamp=now())
                 view, route = render(snap,status,header,lifetime)
@@ -245,6 +251,8 @@ def run(args, sock, settings):
                 reports.publish(String(data=msg))
                 log.write(msg+'\n')
     finally:
+        if sock is None:
+            app.sound.link.close()
         if args.ros2:
             executor.shutdown()
             thread.join(timeout=1.)
@@ -262,10 +270,13 @@ def main():
     p.add_argument('--output',required=True,type=Path)
     p.add_argument('--settings',required=True,type=Path)
     p.add_argument('--mic-rotation-file',type=Path)
-    p.add_argument('--bind',required=True)
-    p.add_argument('--peer',required=True)
-    p.add_argument('--port',type=int,required=True)
+    p.add_argument('--tamago-fd',type=int)
+    p.add_argument('--bind',default='127.0.0.1')
+    p.add_argument('--peer',default='127.0.0.1')
+    p.add_argument('--port',type=int,default=5005)
     args=p.parse_args()
+    if args.tamago_fd is not None:
+        return run(args,None,json.loads(args.settings.read_text()))
     with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as sock:
         sock.bind((args.bind,args.port))
         sock.setblocking(False)

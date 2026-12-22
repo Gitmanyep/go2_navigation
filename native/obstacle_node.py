@@ -191,6 +191,7 @@ def main():
     from std_msgs.msg import String, Header
     p=argparse.ArgumentParser()
     p.add_argument('--handoff-fd', type=int)
+    p.add_argument('--tamago-fd', type=int)
     p.add_argument('--output',type=Path,required=True)
     p.add_argument('--settings',type=Path,default=ROOT/'config/native_obstacle_plan.json')
     a=p.parse_args(rospy.myargv()[1:])
@@ -203,6 +204,11 @@ def main():
         settings=live_settings(settings)
     control_status='LIVE | WAITING FOR HANDOFF' if link else 'NO CONTROL'
     engine=ObstaclePreview(settings, latch_direction_goal=link is not None, remote_start=link is not None)
+    bird=None
+    if a.tamago_fd is not None:
+        if link is None:p.error('TAMAGO preview uses acoustic_preview.py')
+        from native.tamago import TamagoBearing
+        bird=TamagoBearing(settings['goal_distance_m'],a.tamago_fd)
     requested_at=None
     owner=phase=None
     rospy.init_node('go2_obstacle_only_path_preview')
@@ -237,10 +243,12 @@ def main():
     subs=[
         rospy.Subscriber(settings['topics']['cloud'],PointCloud2,lambda m:submit('cloud',m),queue_size=1,buff_size=2**24),
         rospy.Subscriber('/go2/native/odom',Odometry,lambda m:submit('odom',m),queue_size=1),
-        rospy.Subscriber('/go2/native/status',String,lambda m:submit('metadata',m),queue_size=1),
-        rospy.Subscriber('/go2/obstacle_preview/floor_input',PointStamped,lambda m:submit('floor',m),queue_size=1),
-        rospy.Subscriber('/go2/obstacle_preview/goal_input',PoseStamped,lambda m:submit('goal',m),queue_size=1),
-        rospy.Subscriber('/go2/navigation/direction',String,lambda m:submit('direction',m),queue_size=1)]
+        rospy.Subscriber('/go2/native/status',String,lambda m:submit('metadata',m),queue_size=1)]
+    if bird is None:
+        subs.extend([
+            rospy.Subscriber('/go2/obstacle_preview/floor_input',PointStamped,lambda m:submit('floor',m),queue_size=1),
+            rospy.Subscriber('/go2/obstacle_preview/goal_input',PoseStamped,lambda m:submit('goal',m),queue_size=1),
+            rospy.Subscriber('/go2/navigation/direction',String,lambda m:submit('direction',m),queue_size=1)])
     if engine.scan:
         subs.append(rospy.Subscriber(settings['topics']['deskewed'],PointCloud2,
             lambda m:submit('deskewed',m),queue_size=4,buff_size=2**22))
@@ -292,6 +300,7 @@ def main():
                 if not engine.pose_input(m.header.stamp.to_sec(),[pp.x,pp.y,pp.z],
                                          [q.x,q.y,q.z,q.w],m.header.frame_id,m.child_frame_id,mono):
                     raise ValueError(engine.last_error)
+                if bird is not None:bird.pose(mono,engine.pose)
             elif kind=='deskewed':
                 engine.scan.observe(m.header.stamp.to_sec(),m.header.frame_id,pointcloud_xyz(m),mono)
             elif kind=='cloud':
@@ -344,7 +353,11 @@ def main():
             if kind=='deskewed':
                 engine.scan.reject(exc)
             if kind=='cloud':engine.voxel_clock.invalidate(last_input_error)
-            if kind=='odom':engine.pose_clock.invalidate(last_input_error)
+            if kind=='odom':
+                engine.pose_clock.invalidate(last_input_error)
+                if bird is not None:
+                    bird.poses.clear()
+                    bird.clear('invalid_odom')
             if kind in ('cloud','odom'):
                 engine.floor_samples.clear()
             if kind=='goal' or (kind=='direction' and engine.direction is not None):
@@ -490,8 +503,28 @@ def main():
                             centre_xy=centre.tolist() if centre is not None else None))+'\n')
             if planner:
                 planner.tracking = owner=='PLANNER'
+            if bird is not None:
+                bird.drain()
+                if not engine.pose_clock.valid(time.monotonic()) or engine.pose_clock.restart_required:
+                    bird.poses.clear()
+                    bird.clear('odom_timeout')
+                engine.set_tamago_target(bird)
+                planned_version=bird.version
             plan_start=time.monotonic()
             snap=engine.snapshot(plan_start,planner=planner)
+            if bird is not None:
+                # A revocation arriving during search must veto even a ready
+                # result. Newer audio cannot extend this snapshot's deadline.
+                bird.drain()
+                veto=bird.veto(engine.zone_press)
+                if requested_at is not None and engine.zone_press is None:
+                    veto='tamago_reconfirm_ab'
+                if bird.version!=planned_version:
+                    veto='tamago_target_changed'
+                if veto:
+                    last_input_error=veto
+                    snap.update(path=[],goal=None,candidate=[0.,0.],reason=veto)
+                snap['tamago']=bird.status(time.monotonic())
             computed=time.monotonic()
             if 'search_ms' in snap:
                 check_cost=min(.10,max(.85*check_cost,computed-plan_start))
@@ -660,6 +693,10 @@ def main():
             if snap['pose']:
                 label.pose.position.x,label.pose.position.y,z=snap['pose']['position'];label.pose.position.z=z+.7
             label.text=control_status+'\n'+snap['ground_model'].upper()+' GROUND | '+snap['reason']+'   v %.2f   w %.2f'%tuple(snap['candidate'])
+            if bird is not None:
+                label.text+='\nTAMAGO | '+bird.reason
+                if bird.body is not None:
+                    label.text+=' %+.1f deg'%math.degrees(math.atan2(bird.body[1],bird.body[0]))
             if link:
                 task=snap['navigation_task']
                 label.text+='\nTASK '+task['state']
@@ -670,7 +707,8 @@ def main():
                 if task.get('command_id') is not None:
                     label.text+=' #'+str(task['command_id'])
             if snap['floor_source']=='searching':
-                label.text+='\nAUTO FLOOR %d/3 | Publish Point: manual'%snap['floor_confirmation_frames']
+                label.text+='\nAUTO FLOOR %d/3'%snap['floor_confirmation_frames']
+                if bird is None:label.text+=' | Publish Point: manual'
             elif snap['floor_z'] is not None:
                 label.text+='\n%s FLOOR %.2f m'%(snap['floor_source'].upper(),snap['floor_z'])
             if snap['valid'] and snap['start_zone_centre_xy'] is not None:
@@ -745,6 +783,7 @@ def main():
                 print('OBSTACLE_PREVIEW',snap['reason'],'path',len(snap['path']),'candidate',snap['candidate'],flush=True)
                 next_report=start+1.
     finally:
+        if bird is not None:bird.link.close()
         if link:
             link.close()
         if searches:searches.shutdown(wait=True)

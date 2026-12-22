@@ -1,0 +1,17 @@
+YAMNet by Google / TensorFlow. Model and label map are unmodified.
+Model source (TensorFlow Lite audio classification example)
+https://storage.googleapis.com/download.tensorflow.org/models/tflite/task_library/audio_classification/android/lite-model_yamnet_classification_tflite_1.tflite
+SHA-256 10c95ea3eb9a7bb4cb8bddf6feb023250381008177ac162ce169694d05c317de
+
+Label map
+https://raw.githubusercontent.com/tensorflow/models/master/research/audioset/yamnet/yamnet_class_map.csv
+SHA-256 cdf24d193e196d9e95912a2667051ae203e92a2ba09449218ccb40ef787c6df2
+All 521 display names match the embedded yamnet_label_list.txt in order.
+
+Upstream project and license (see LICENSE.txt)
+https://github.com/tensorflow/models/tree/master/research/audioset/yamnet
+https://github.com/tensorflow/models/blob/master/LICENSE
+https://www.kaggle.com/models/google/yamnet
+
+These credits and the upstream license concern the third-party assets in this directory.
+The package contains no recorded AudioSet clips.

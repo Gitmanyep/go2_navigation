@@ -1,0 +1,3 @@
+# Preserve upstream model and label map checksums on all checkouts.
+yamnet_class_map.csv -text whitespace=cr-at-eol
+yamnet.tflite binary

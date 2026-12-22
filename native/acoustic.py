@@ -129,6 +129,9 @@ class Bearing:
             self.clear('low_confidence')
             return
         captured = mono - max(0., age)
+        self.project(v, captured, confidence)
+
+    def project(self, v, captured, confidence=None):
         self.body, self.confidence, self.deadline = v, confidence, captured+MAX_AGE
         pair = min(self.poses, key=lambda p: abs(p[0]-captured), default=None)
         if pair is None or abs(pair[0]-captured) > MAX_POSE_SKEW:

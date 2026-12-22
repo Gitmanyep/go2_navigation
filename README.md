@@ -1,6 +1,6 @@
 # Go2 原厂雷达与手动控制
 
-本工程只接入 Go2 原厂雷达、原厂体素和里程计。背部 Livox 与 Point-LIO 已归档至同级的 `another livox` 目录。两个目录分别保留所需的共用算法，可以独立复制。更新 Git 仓库不会更新同级目录。
+本工程接入 Go2 原厂雷达、原厂体素和里程计，可选 TAMAGO-03 鸟鸣方向输入。背部 Livox 与 Point-LIO 已归档至同级的 `another livox` 目录。两个目录分别保留所需的共用算法，可以独立复制。更新 Git 仓库不会更新同级目录。
 
 **路径规划默认只输出预览。** 显式使用 [遥控器授权模式](startup.md#5-可选的遥控器授权模式) 后，A+B 可以授权实际运动，尚未实机验收。原厂雷达入口默认可能发送雷达开启请求，纯订阅时按 [原厂雷达说明](native/README.md) 使用 `--no-radar-on`。雷达开启和运动控制是不同的操作。
 
@@ -12,6 +12,7 @@
 | 原厂点云、滚动地形、体素 | [原厂雷达与 RViz](native/README.md) |
 | 静态障碍路径预览 | [原厂体素和里程计](docs/obstacle_only_preview.md) |
 | 方向输入 | `scripts/physical_keypad.py`，供原厂路径预览订阅 |
+| TAMAGO 鸟鸣寻向 | [采集、预览与可选遥控授权](docs/tamago.md) · `./bin/go2-acoustic --check` 只检查环境和模型 |
 | 声学方向和路径预览 | [UDP 接口与 RViz](docs/acoustic_preview.md) · `./bin/go2-obstacle-preview --acoustic` |
 | 手动面板和只读监测 | `./bin/go2-nav manual-preview`、`manual-live` 和 `monitor` |
 | 离线 PCD 分析 | `python3 -m navigation.inspect_pcd /path/to/map.pcd --output logs/pcd-review` |
