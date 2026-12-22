@@ -50,7 +50,7 @@ class Preview:
         e = self.engine
         for mono,m in batch['pose']:
             p, q = m.pose.pose.position, m.pose.pose.orientation
-            if e.pose_input(stamp(m), [p.x,p.y,p.z], [q.x,q.y,q.z],
+            if e.pose_input(stamp(m), [p.x,p.y,p.z], [q.x,q.y,q.z,q.w],
                             m.header.frame_id, m.child_frame_id, mono):
                 self.sound.pose(mono,e.pose)
             else:
