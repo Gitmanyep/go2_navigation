@@ -1,15 +1,17 @@
 # Go2 原厂雷达与路径预览启动
 
+**鸟鸣导航请直接看 [TAMAGO 启动指南](TAMAGO_START.md)。** 本页下文是数字键盘与 RViz 目标模式，授权时限不同。
+
 本页在 **NoMachine 连接后的机载电脑终端**使用。默认只显示原厂体素、方向目标、路径和候选速度。只有第 5 节的 `--remote-live` 模式允许遥控器授权运动，尚未实机验收。
 
-2026-12-15 使用的机载工程目录为 `/home/unitree/go2_laptop_test_20261215_jJBZJ2`。同步文件不会自动重启运行中的进程。切换目录后请相应调整下方路径，日志保存在启动程序所在的工程目录。
+2026-12-23 使用的机载工程目录为 `/home/unitree/go2_session_20261220_zC4CA1`。同步文件不会自动重启运行中的进程。切换目录后请相应调整下方路径，日志保存在启动程序所在的工程目录。
 
 ## 1. 检查是否已经启动
 
 打开机载终端，复制：
 
 ```bash
-cd /home/unitree/go2_laptop_test_20261215_jJBZJ2
+cd /home/unitree/go2_session_20261220_zC4CA1
 pgrep -af '[n]ative/runner.py|[n]ative/obstacle_runner.py|[p]hysical_keypad.py'
 ```
 
@@ -20,7 +22,7 @@ pgrep -af '[n]ative/runner.py|[n]ative/obstacle_runner.py|[p]hysical_keypad.py'
 终端一：
 
 ```bash
-cd /home/unitree/go2_laptop_test_20261215_jJBZJ2
+cd /home/unitree/go2_session_20261220_zC4CA1
 ./bin/go2-native --voxel --no-radar-on --no-rviz
 ```
 
@@ -31,7 +33,7 @@ cd /home/unitree/go2_laptop_test_20261215_jJBZJ2
 终端二在已更新的机载工程目录使用新版默认配置。
 
 ```bash
-cd /home/unitree/go2_laptop_test_20261215_jJBZJ2
+cd /home/unitree/go2_session_20261220_zC4CA1
 ./bin/go2-obstacle-preview
 ```
 
@@ -46,7 +48,7 @@ cd /home/unitree/go2_laptop_test_20261215_jJBZJ2
 终端三：
 
 ```bash
-cd /home/unitree/go2_laptop_test_20261215_jJBZJ2
+cd /home/unitree/go2_session_20261220_zC4CA1
 source /opt/ros/noetic/setup.bash
 unset ROS_HOSTNAME
 export ROS_MASTER_URI=http://127.0.0.1:11311
@@ -81,7 +83,7 @@ export ROS_IP=127.0.0.1
 另开终端，查看最近一次启动目录：
 
 ```bash
-cd /home/unitree/go2_laptop_test_20261215_jJBZJ2
+cd /home/unitree/go2_session_20261220_zC4CA1
 ls -td logs/native_lidar_* | head -1
 ls -td logs/obstacle_only_* | head -1
 ```
@@ -89,7 +91,7 @@ ls -td logs/obstacle_only_* | head -1
 查看最新规划状态：
 
 ```bash
-cd /home/unitree/go2_laptop_test_20261215_jJBZJ2
+cd /home/unitree/go2_session_20261220_zC4CA1
 GO2_PLAN_LOG=$(ls -td logs/obstacle_only_* | head -1)
 tail -f "$GO2_PLAN_LOG/obstacle_status.jsonl"
 ```
@@ -99,7 +101,7 @@ tail -f "$GO2_PLAN_LOG/obstacle_status.jsonl"
 查看最新雷达桥接状态：
 
 ```bash
-cd /home/unitree/go2_laptop_test_20261215_jJBZJ2
+cd /home/unitree/go2_session_20261220_zC4CA1
 GO2_LIDAR_LOG=$(ls -td logs/native_lidar_* | head -1)
 tail -f "$GO2_LIDAR_LOG/status.jsonl"
 ```
