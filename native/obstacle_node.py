@@ -118,7 +118,8 @@ def encode_plan(packet):
     data = json.dumps(packet,allow_nan=False).encode()
     if packet['reason']=='ready' and time.monotonic() >= packet['deadline']:
         packet = dict(started=packet['started'], requested_at=packet['requested_at'],
-                      reason='native_input_timeout')
+                      reason=('plan_expired' if packet.get('limit') in ('plan','guide')
+                              else 'native_input_timeout'))
         data = json.dumps(packet,allow_nan=False).encode()
     return packet, data
 
@@ -216,6 +217,7 @@ def main():
         bird=TamagoBearing(settings['goal_distance_m'],a.tamago_fd)
     requested_at=None
     owner=phase=None
+    last_release=-1.
     rospy.init_node('go2_obstacle_only_path_preview')
     prefix='/go2/obstacle_preview/'
     pubs={k:rospy.Publisher(prefix+k,cls,queue_size=1) for k,cls in [
@@ -486,6 +488,10 @@ def main():
                     if not reply:
                         raise ConnectionError('handoff_disconnected')
                     state=json.loads(reply)
+                    if state.get('released_at', -1.) > last_release:
+                        last_release=state['released_at']
+                        planner.invalidate()
+                        previous_request=previous_deadline=None
                     owner=state['owner']
                     phase=state.get('phase',owner)
                     control_status='LIVE | '+' | '.join((phase,state['remote'],state['plan']))
@@ -541,9 +547,6 @@ def main():
                 check_cost=min(.10,max(.85*check_cost,computed-plan_start))
             if link:
                 packet=plan_packet(engine,snap,plan_start,last_input_error or engine.zone_error)
-                if session and requested_at is not None and packet['reason']=='ready':
-                    if packet['deadline'] > session.until:
-                        packet.update(deadline=session.until, limit='bird_session')
                 limiter=packet.get('limit')
                 snap['navigation_task']=engine.navigation_task(plan_start,snap['reason'])
                 # Local-only renewal is restricted to the current active request.
@@ -712,7 +715,7 @@ def main():
             if bird is not None:
                 label.text+='\nTAMAGO | '+bird.reason
                 if session and requested_at is not None:
-                    label.text+=' | ARMED %.0fs | %s'%(max(0.,session.until-sent),session.state)
+                    label.text+=' | ARMED | '+session.state
                 if bird.body is not None:
                     label.text+=' %+.1f deg'%math.degrees(math.atan2(bird.body[1],bird.body[0]))
             if link:

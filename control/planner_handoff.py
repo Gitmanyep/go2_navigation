@@ -13,7 +13,7 @@ import time
 
 from factory_backend import ModeUnconfirmed, AvoidanceUnconfirmed, read_avoidance
 from manual_panel import real_client
-from plan_link import BIRD_SESSION_S, checked_twist, MAX_AGE, PAUSE_REASONS
+from plan_link import checked_twist, MAX_AGE, PAUSE_REASONS
 from remote_handoff_preview import REMOTE_TOPIC, RemoteHandoff
 
 
@@ -31,9 +31,14 @@ WAITABLE = {'route_pending', 'waiting_for_deskewed', 'deskewed_timeout', 'deskew
             'source_repeated_or_backlogged', 'voxel_odometry_time_mismatch'}
 
 
+# Only transient planning gaps may retain the operator's bird request.
+REPLAN = frozenset(('route_pending', 'planning_timeout', 'plan_expired',
+                     'local_without_tracking', 'tamago_waiting', 'tamago_arrived'))
+
+
 def acquisition_state(packet, requested_at, now, bird_session=False):
-    """One fixed window measured from release, independent of plan leases."""
-    if now >= requested_at + (BIRD_SESSION_S if bird_session else PLAN_WAIT_S):
+    """Only ordinary handoffs have a fixed acquisition window."""
+    if not bird_session and now >= requested_at + PLAN_WAIT_S:
         return 'plan_wait_timeout'
     # A plan can have started after release but before the planner received
     # this gesture. Never authorize or veto a new request with that old zone.
@@ -44,7 +49,7 @@ def acquisition_state(packet, requested_at, now, bird_session=False):
         return 'waiting_for_plan'
     reason = packet['reason']
     if bird_session:
-        if reason in ('tamago_waiting', 'tamago_arrived', 'route_pending'):
+        if reason in REPLAN:
             return 'waiting_for_plan'
         if reason in WAITABLE:
             return reason
@@ -73,7 +78,7 @@ class Handoff:
     def __init__(self, client, link, shutdown, bird_session=False):
         self.bird_session = bird_session
         self.released_at = -1.
-        self.wait_s = BIRD_SESSION_S if bird_session else PLAN_WAIT_S
+        self.wait_s = None if bird_session else PLAN_WAIT_S
         self.client, self.link, self.shutdown = client, link, shutdown
         self.gate = RemoteHandoff()
         self.lock = threading.Lock()
@@ -141,10 +146,6 @@ class Handoff:
             now = time.monotonic()
             self.gate.tick(now)
             if (self.bird_session and self.gate.requested_at is not None
-                    and now >= self.gate.requested_at + BIRD_SESSION_S):
-                self.cancel_reason = 'bird_session_expired'
-                self.gate.cancel(self.cancel_reason)
-            if (self.bird_session and self.gate.requested_at is not None
                     and now - max(self.gate.requested_at, self.packet.get('started', -1)) >= MAX_AGE):
                 self.cancel_reason = 'bird_planner_timeout'
                 self.gate.cancel(self.cancel_reason)
@@ -152,15 +153,28 @@ class Handoff:
                 return self.gate.requested_at
             return None
 
-    def cancel(self, reason):
+    def replan(self, request, reason):
+        # Never recreate a gesture. The remote callback can revoke it during
+        # release. A failed stop propagates to the worker shutdown path.
+        if (not self.bird_session or request is None or self.request_time() != request
+                or self.packet.get('requested_at') != request or not self.client.api_owned):
+            self.cancel(reason)
+            return
+        self.cancel(reason, keep_request=True)
+
+    def cancel(self, reason, *, keep_request=False):
         # Freeze both deadlines BEFORE zero/stop/ownership RPCs. Do no I/O
         # until the stop has been attempted.
         decision = time.monotonic()
         old_deadline = self.client.arm_deadline if self.client.armed else None
-        with self.lock:
-            self.gate.cancel(reason)
+        if not keep_request:
+            with self.lock:
+                self.gate.cancel(reason)
         release(self.client)
-        self.stop_detail = dict(reason=reason, decision=decision, released=time.monotonic(),
+        released = time.monotonic()
+        if keep_request:
+            self.released_at = released
+        self.stop_detail = dict(reason=reason, decision=decision, released=released,
                                 active_deadline=old_deadline, packet_deadline=self.packet.get('deadline'),
                                 received=self.received_at, packet_started=self.packet.get('started'),
                                 packet_reason=self.packet.get('reason'))
@@ -174,9 +188,14 @@ class Handoff:
         if self.pause is not None:
             self.stop_detail['pause'] = self.pause
         self.pause = self.resumed = None
-        # A gesture during a blocking release cannot re-arm the next cycle.
-        with self.lock:
-            self.gate.cancel(reason)
+        # Reject new gestures during release, including a cancel + re-arm.
+        if keep_request:
+            with self.lock:
+                if self.gate.requested_at != self.packet.get('requested_at'):
+                    self.gate.cancel('request_changed')
+        else:
+            with self.lock:
+                self.gate.cancel(reason)
         self.next_send = 0.
         self.active_request = None
         self.active_limit = None
@@ -208,6 +227,10 @@ class Handoff:
             self.cancel('pause_expired')
 
     def acquisition(self, packet, request, now):
+        # The packet already cached when a lease expired also predates stop.
+        if (self.bird_session and packet and packet.get('reason') == 'ready'
+                and packet.get('tracking_started', packet['started']) <= self.released_at):
+            return 'waiting_for_plan'
         return acquisition_state(packet, request, now, self.bird_session)
 
     def receive(self):
@@ -224,7 +247,8 @@ class Handoff:
             packet = json.loads(data)
             if packet['started'] <= self.packet.get('started', -1):
                 raise ValueError('planner_replay')
-            if packet['started'] <= self.released_at and packet['reason']=='ready':
+            if (packet['reason']=='ready' and min(packet['started'], packet.get('tracking_started', packet['started']))
+                    <= self.released_at):
                 packet = dict(started=packet['started'], reason='tamago_waiting',
                               requested_at=packet.get('requested_at'))
             self.packet = packet
@@ -232,23 +256,19 @@ class Handoff:
                 request = self.request_time()
                 if request is None or packet.get('requested_at') != request:
                     self.cancel(self.cancel_reason or 'plan_request_mismatch')
-                elif (self.bird_session and packet['reason']=='tamago_arrived'
-                      and self.active_request==request and self.pause is None
-                      and not self.client.needs_release()):
-                    # Stop and return ownership before waiting for another call.
-                    # Discard positive packets computed during the release RPC.
-                    release(self.client)
-                    self.active_request = self.active_limit = self.resumed = None
-                    self.next_send = 0.
-                    self.released_at = time.monotonic()
+                elif self.bird_session and packet['reason'] in REPLAN:
+                    self.replan(request, packet['reason'])
                 elif packet.get('local_only') and (self.pause is not None
                         or self.active_request != request or not self.client.armed
                         or not self.client.api_owned or self.client.needs_release()):
-                    self.cancel('local_without_tracking')
+                    self.replan(request, 'local_without_tracking')
                 elif packet['reason'] in PAUSE_REASONS and self.active_request is not None:
                     self.pause_motion(request)
                 elif checked_twist(packet, time.monotonic()) is None:
-                    self.cancel(packet['reason'] if packet['reason'] != 'ready' else 'plan_expired')
+                    if packet['reason'] == 'ready' and packet['deadline'] <= time.monotonic():
+                        self.replan(request, 'plan_expired')
+                    else:
+                        self.cancel(packet['reason'] if packet['reason'] != 'ready' else 'invalid_plan')
             else:
                 request = self.request_time()
                 if request is not None:
@@ -272,8 +292,10 @@ class Handoff:
             return False
         # Only bridge a short headroom dip, never a gap in permission.
         # Do not use the backend's generic five-second arm deadline.
-        end = min(now+TRANSFER_BUDGET_S, request+self.wait_s,
+        end = min(now+TRANSFER_BUDGET_S,
                   self.packet['deadline'], self.client.arm_deadline)
+        if not self.bird_session:
+            end = min(end, request+self.wait_s)
         for _ in range(10):
             if self.request_time()!=request or not self.client.api_owned:
                 return False
@@ -364,12 +386,18 @@ class Handoff:
                 return
             if not self.client.armed or not self.finish_transfer(request):
                 if self.client.armed or self.client.api_owned:
-                    self.cancel('arming_plan_lost' if self.request_time()==request else 'arming_cancelled')
+                    if self.request_time() == request:
+                        self.replan(request, 'arming_plan_lost')
+                    else:
+                        self.cancel('arming_cancelled')
                 return
             self.active_request = request
         elif self.active_request != request or self.client.needs_release():
             cause = 'request_changed' if self.active_request != request else 'active_lease_expired'
-            self.cancel('authorization_lost')
+            if cause == 'active_lease_expired':
+                self.replan(request, 'authorization_lost')
+            else:
+                self.cancel('authorization_lost')
             self.stop_detail['cause'] = cause
             return
         if not self.client.api_owned:
@@ -377,7 +405,10 @@ class Handoff:
         now = time.monotonic()
         twist = checked_twist(self.packet, now)
         if twist is None or self.request_time() != request:
-            self.cancel('authorization_lost')
+            if self.packet.get('reason') == 'ready' and self.packet['deadline'] <= now:
+                self.replan(request, 'authorization_lost')
+            else:
+                self.cancel('authorization_lost')
             self.stop_detail['cause'] = 'plan_invalid_or_expired' if twist is None else 'request_changed'
             return
         if self.pause is not None and time.monotonic() >= self.pause['deadline']:
@@ -391,7 +422,7 @@ class Handoff:
                 # renew_plan. Revoke it just as we would at the earlier check.
                 if str(exc) != 'planner_lease_expired':
                     raise
-                self.cancel('authorization_lost')
+                self.replan(request, 'authorization_lost')
                 self.stop_detail['cause'] = 'expired_during_renewal'
                 return
         self.active_limit = self.packet.get('limit')
@@ -403,7 +434,10 @@ class Handoff:
         if acquiring:
             state = self.acquisition(self.packet,request,time.monotonic())
             if state != 'ready':
-                self.cancel('arming_plan_lost' if state=='waiting_for_plan' else state)
+                if state == 'waiting_for_plan':
+                    self.replan(request, 'arming_plan_lost')
+                else:
+                    self.cancel(state)
                 return
         if self.client.Move(*twist) != 0:
             raise RuntimeError('planner_move_failed')
@@ -434,6 +468,8 @@ class Handoff:
             record = dict(monotonic=time.monotonic(), owner=state, remote=reason,
                           plan=plan, pressed_at=pressed_at, requested_at=requested_at)
             record['phase'] = phase
+            if self.bird_session:
+                record['released_at'] = self.released_at
             if self.avoidance_error is not None:
                 record['avoidance_error'] = self.avoidance_error[:180]
             if self.pause is not None:

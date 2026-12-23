@@ -132,15 +132,12 @@ class BirdSession:
         self.request = self.endpoint = None
         self.faults = 0
         self.state = 'MANUAL'
-        self.until = 0.
 
     def prepare(self, engine, bird, request):
-        from control.plan_link import BIRD_SESSION_S
         if request != self.request:
             self.request = request
             self.endpoint = None
             self.faults = bird.faults
-            self.until = 0. if request is None else request + BIRD_SESSION_S
             bird.after = -math.inf if request is None else request
             bird.clear('waiting_for_sound')
         self.version = bird.version
@@ -153,7 +150,7 @@ class BirdSession:
         # Only live microphone heartbeats can keep the task enabled. These are
         # independent of the pose, map, scan and fresh swept-command leases.
         self.state = 'FIXED GOAL'
-        engine.direction = (self.body, min(self.until, bird.stamp + MAX_AGE))
+        engine.direction = (self.body, bird.stamp + MAX_AGE)
         engine.direction_axis = engine.goal = None
         engine.direction_target = self.endpoint.copy()
         engine.direction_command = self.command
@@ -166,8 +163,6 @@ class BirdSession:
             self.endpoint = None
             self.state = 'MIC RESET'
             return fault
-        if now >= self.until:
-            return 'bird_session_expired'
         if (bird.faults != self.faults or bird.stamp is None
                 or not 0 <= now - bird.stamp < MAX_AGE):
             return 'tamago_stream_invalid'
@@ -198,5 +193,5 @@ class BirdSession:
             self.command = engine.direction_command
 
     def status(self, now):
-        return dict(session_state=self.state, seconds_left=round(max(0.,self.until-now),2),
+        return dict(session_state=self.state, seconds_left=None,
                     locked_goal_xy=None if self.endpoint is None else self.endpoint.tolist())
