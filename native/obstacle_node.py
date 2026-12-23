@@ -192,6 +192,7 @@ def main():
     p=argparse.ArgumentParser()
     p.add_argument('--handoff-fd', type=int)
     p.add_argument('--tamago-fd', type=int)
+    p.add_argument('--bird-session',action='store_true')
     p.add_argument('--output',type=Path,required=True)
     p.add_argument('--settings',type=Path,default=ROOT/'config/native_obstacle_plan.json')
     a=p.parse_args(rospy.myargv()[1:])
@@ -204,7 +205,11 @@ def main():
         settings=live_settings(settings)
     control_status='LIVE | WAITING FOR HANDOFF' if link else 'NO CONTROL'
     engine=ObstaclePreview(settings, latch_direction_goal=link is not None, remote_start=link is not None)
-    bird=None
+    bird=session=None
+    if a.bird_session:
+        if a.tamago_fd is None or link is None:p.error('bird session requires local live audio')
+        from native.tamago import BirdSession
+        session=BirdSession()
     if a.tamago_fd is not None:
         if link is None:p.error('TAMAGO preview uses acoustic_preview.py')
         from native.tamago import TamagoBearing
@@ -508,7 +513,10 @@ def main():
                 if not engine.pose_clock.valid(time.monotonic()) or engine.pose_clock.restart_required:
                     bird.poses.clear()
                     bird.clear('odom_timeout')
-                engine.set_tamago_target(bird)
+                if session:
+                    session.prepare(engine,bird,requested_at)
+                else:
+                    engine.set_tamago_target(bird)
                 planned_version=bird.version
             plan_start=time.monotonic()
             snap=engine.snapshot(plan_start,planner=planner)
@@ -516,20 +524,26 @@ def main():
                 # A revocation arriving during search must veto even a ready
                 # result. Newer audio cannot extend this snapshot's deadline.
                 bird.drain()
-                veto=bird.veto(engine.zone_press)
+                veto=(session.review(engine,bird,snap,time.monotonic()) if session
+                      else bird.veto(engine.zone_press))
                 if requested_at is not None and engine.zone_press is None:
                     veto='tamago_reconfirm_ab'
-                if bird.version!=planned_version:
+                if session is None and bird.version!=planned_version:
                     veto='tamago_target_changed'
                 if veto:
-                    last_input_error=veto
+                    last_input_error=veto if veto in ('tamago_mic_not_ready','tamago_reconfirm_ab','tamago_stream_invalid') else (last_input_error or engine.zone_error or veto)
                     snap.update(path=[],goal=None,candidate=[0.,0.],reason=veto)
                 snap['tamago']=bird.status(time.monotonic())
+                if session:
+                    snap['tamago'].update(session.status(time.monotonic()))
             computed=time.monotonic()
             if 'search_ms' in snap:
                 check_cost=min(.10,max(.85*check_cost,computed-plan_start))
             if link:
                 packet=plan_packet(engine,snap,plan_start,last_input_error or engine.zone_error)
+                if session and requested_at is not None and packet['reason']=='ready':
+                    if packet['deadline'] > session.until:
+                        packet.update(deadline=session.until, limit='bird_session')
                 limiter=packet.get('limit')
                 snap['navigation_task']=engine.navigation_task(plan_start,snap['reason'])
                 # Local-only renewal is restricted to the current active request.
@@ -571,6 +585,8 @@ def main():
                 sent=time.monotonic()
                 if packet['reason']=='ready':
                     waiting_route=bool(packet.get('local_only'))
+                    if session and requested_at is not None:
+                        session.commit(engine,snap)
                     planner.sent(snap)
                     planner.submit_refresh()
                 elif packet['reason']=='route_pending':
@@ -695,6 +711,8 @@ def main():
             label.text=control_status+'\n'+snap['ground_model'].upper()+' GROUND | '+snap['reason']+'   v %.2f   w %.2f'%tuple(snap['candidate'])
             if bird is not None:
                 label.text+='\nTAMAGO | '+bird.reason
+                if session and requested_at is not None:
+                    label.text+=' | ARMED %.0fs | %s'%(max(0.,session.until-sent),session.state)
                 if bird.body is not None:
                     label.text+=' %+.1f deg'%math.degrees(math.atan2(bird.body[1],bird.body[0]))
             if link:

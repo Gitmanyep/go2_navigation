@@ -1,6 +1,7 @@
 """Private, same-host planner lease. No ROS or robot dependencies."""
 import math
 
+BIRD_SESSION_S = 60.
 MAX_FORWARD = .50
 MAX_YAW = .80
 MAX_AGE = .50

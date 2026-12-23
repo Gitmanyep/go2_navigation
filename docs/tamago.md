@@ -15,7 +15,7 @@ arecord -l
 
 `--check` 只加载 ALSA 库、阵列坐标、YAMNet、标签和定位参数，不采音、不运行 ROS 或 SDK。机载声学进程使用 `/home/unitree/miniforge3/envs/rl/bin/python`，规划器保持原有解释器。Ubuntu 22.04 笔记本使用系统 Python 3.10，首次安装可用 `python3 -m pip install --only-binary=:all: --target local/tamago-py310 -r acoustic/requirements.txt`。依赖留在本机。
 
-阵列水平固定，核对通道与 [XML](../config/microphones.xml) ID 0 到 7 的对应关系。`--yaw-deg` 为从机身正前转到阵列 +X（ID 0 径向）的安装角，左正右负。下文假设声卡 2、设备 0，ID 0 朝前。按实际硬件替换。仅用 ALSA 直接硬件设备，要求八路交织 PCM。默认 16 kHz，可加 `--rate 48000` 使用 48 kHz 采集和带抗混叠滤波的降采样。支持 S24_3LE、S16_LE、S32_LE、S24_LE。实际格式见 tamago.log。采集溢出或短读会退出，排查设备占用、采样率和 CPU 后再启动。
+阵列水平固定，核对通道与 [XML](../config/microphones.xml) ID 0 到 7 的对应关系。`--yaw-deg` 为从机身正前转到阵列 +X（ID 0 径向）的安装角，左正右负。下文假设声卡 2、设备 0，ID 0 朝前。按实际硬件替换。仅用 ALSA 直接硬件设备，要求八路交织 PCM。默认 16 kHz，可加 `--rate 48000` 使用 48 kHz 采集和带抗混叠滤波的降采样。支持 S24_3LE、S16_LE、S32_LE、S24_LE。实际格式见 tamago.log。ALSA 采集错误会撤销声控并每秒重试。持续报错时检查 USB 连接、设备占用和采样率。
 
 ## 2. 默认预览
 
@@ -53,3 +53,9 @@ arecord -l
 每次运行保存到 `logs/tamago_时间/`。看 `tamago.log` 的采集格式、分类、方向、峰值比、数据年龄和拒绝原因，预览看 `acoustic.jsonl` 的 `pose_skew_s`、`plan`、`path_points`，运动看 `obstacle_status.jsonl`、`plan_timing.jsonl` 和 `handoff.log`。默认不保存原始音频。
 
 移植自同级 TAMAGO_Bird_Radar 的 YAMNet 分类、底噪校准和 GEVD-MUSIC。参数见 [acoustic.json](../config/acoustic.json)。保留空间谱平滑，机身姿态补偿后的方向平滑由导航端完成。去掉原窗口使用的鸟鸣和方向保持。谱峰比只用于定位筛选。模型原始来源、校验值与许可见 [SOURCES](../acoustic/models/SOURCES.txt) 和 [LICENSE](../acoustic/models/LICENSE.txt)。没有复制演示录音或接入 WAV 播放。
+
+## 机载鸟鸣会话
+
+当前安装角为 -179°，设备为 hw:TAMAGO03,0。单独预览用 `./bin/go2-tamago-preview`。退出预览后，`./bin/go2-tamago-live` 启用真实运动接管，包含上节之外的 `--bird-session` 选项。
+
+等待麦克风校准完成和地面数据有效，按上节要求确认场地后短按 A+B 并松开。60 秒内可以先授权再播放鸟鸣。确认目标后，即使鸟鸣停止也会继续向已检查的局部终点规划，到达后等待新鸟鸣。按任意键或拨动摇杆撤销。麦克风断开会清除目标并撤销授权，重连校准完成后须重新按 A+B。

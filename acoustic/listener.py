@@ -91,6 +91,27 @@ class Listener:
                     mic_deg=angle, peak_ratio=ratio, margin=margin)
 
 
+def measurements(device, rate, listener):
+    """Keep the private link alive across PCM loss. Only retry ALSA reads."""
+    while True:
+        stream = capture(device, rate, listener.hop)
+        try:
+            while True:
+                try:
+                    end, block = next(stream)
+                except (OSError, StopIteration) as exc:
+                    print('ALSA disconnected:', repr(exc), flush=True)
+                    yield time.monotonic(), dict(valid=False, reason='mic_disconnected')
+                    break
+                stamp = end - listener.window/(2*FS)
+                yield stamp, listener.observe(block, end)
+        finally:
+            stream.close()
+        time.sleep(1.)
+        # Rebuild every audio window, classifier state and noise calibration.
+        listener = Listener()
+
+
 def main():
     parser = argparse.ArgumentParser(allow_abbrev=False)
     parser.add_argument('--check', action='store_true', help='Load dependencies and assets without opening audio')
@@ -109,9 +130,7 @@ def main():
         parser.error('Use bin/go2-acoustic with --device and --yaw-deg')
     with socket.socket(fileno=args.fd) as link:
         link.settimeout(.1)
-        for seq, (end, block) in enumerate(capture(args.device, args.rate, listener.hop)):
-            stamp = end - listener.window/(2*FS)
-            row = listener.observe(block, end)
+        for seq, (stamp, row) in enumerate(measurements(args.device, args.rate, listener)):
             if row['valid']:
                 row['azimuth_deg'] = (row['mic_deg'] + args.yaw_deg + 180) % 360 - 180
             row.update(seq=seq, capture_mono=stamp, age_ms=round(1000*(time.monotonic()-stamp), 2))

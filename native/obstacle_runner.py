@@ -45,7 +45,10 @@ def main():
     parser.add_argument('--seconds',type=float)
     parser.add_argument('--no-rviz',action='store_true')
     parser.add_argument('--settings',type=Path,default=ROOT/'config/native_obstacle_plan.json')
+    parser.add_argument('--bird-session',action='store_true',help='TAMAGO live: A+B permits 60 seconds of listening and tracking')
     a=parser.parse_args()
+    if a.bird_session and not (a.tamago and a.remote_live):
+        parser.error('--bird-session requires TAMAGO remote-live')
     if a.tamago:
         if a.acoustic:parser.error('TAMAGO cannot use the UDP demo input')
         audio_cmd,audio_env=audio_command()
@@ -124,6 +127,8 @@ def main():
             audio_fds=(audio_end.fileno(),)
             planner.extend(['--tamago-fd',str(audio_end.fileno())])
         if a.remote_live:
+            session_args=['--bird-session'] if a.bird_session else []
+            planner.extend(session_args)
             print('REMOTE LIVE | A+B can authorize motion | LOG',run,flush=True)
             sdk_env=dict(env,PYTHONPATH='/home/unitree/unitree_sdk2_python',CYCLONEDDS_HOME=cfg['cyclonedds_home'],
                          LD_LIBRARY_PATH=cfg['cyclonedds_home']+'/lib:'+env.get('LD_LIBRARY_PATH',''))
@@ -132,7 +137,7 @@ def main():
             with ros_end,sdk_end:
                 node=spawn('planner',planner+['--handoff-fd',str(ros_end.fileno())],fds=(ros_end.fileno(),)+audio_fds)
                 worker=spawn('handoff',['/home/unitree/miniforge3/envs/rl/bin/python','-u',str(ROOT/'control/planner_handoff.py'),
-                    '--planner-fd',str(sdk_end.fileno()),'--launcher-pid',str(os.getpid()),'--iface',cfg['interface']],
+                    '--planner-fd',str(sdk_end.fileno()),'--launcher-pid',str(os.getpid()),'--iface',cfg['interface']]+session_args,
                     fds=(sdk_end.fileno(),),sdk_env=sdk_env)
         else:
             node=spawn('planner',planner,fds=audio_fds)

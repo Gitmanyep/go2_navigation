@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
+# 20261223_115627, 26-46s, circular raw median +179 deg, preview only
+exec ./bin/go2-acoustic --device hw:TAMAGO03,0 --yaw-deg -179 --seconds 600

@@ -13,7 +13,7 @@ import time
 
 from factory_backend import ModeUnconfirmed, AvoidanceUnconfirmed, read_avoidance
 from manual_panel import real_client
-from plan_link import checked_twist, MAX_AGE, PAUSE_REASONS
+from plan_link import BIRD_SESSION_S, checked_twist, MAX_AGE, PAUSE_REASONS
 from remote_handoff_preview import REMOTE_TOPIC, RemoteHandoff
 
 
@@ -31,9 +31,9 @@ WAITABLE = {'route_pending', 'waiting_for_deskewed', 'deskewed_timeout', 'deskew
             'source_repeated_or_backlogged', 'voxel_odometry_time_mismatch'}
 
 
-def acquisition_state(packet, requested_at, now):
+def acquisition_state(packet, requested_at, now, bird_session=False):
     """One fixed window measured from release, independent of plan leases."""
-    if now >= requested_at + PLAN_WAIT_S:
+    if now >= requested_at + (BIRD_SESSION_S if bird_session else PLAN_WAIT_S):
         return 'plan_wait_timeout'
     # A plan can have started after release but before the planner received
     # this gesture. Never authorize or veto a new request with that old zone.
@@ -43,6 +43,11 @@ def acquisition_state(packet, requested_at, now):
     if packet.get('local_only'):
         return 'waiting_for_plan'
     reason = packet['reason']
+    if bird_session:
+        if reason in ('tamago_waiting', 'tamago_arrived', 'route_pending'):
+            return 'waiting_for_plan'
+        if reason in WAITABLE:
+            return reason
     if reason in WAITABLE or (reason == 'ready' and packet['deadline'] <= now):
         return 'waiting_for_plan'
     if reason != 'ready':
@@ -65,7 +70,10 @@ def release(client):
 
 
 class Handoff:
-    def __init__(self, client, link, shutdown):
+    def __init__(self, client, link, shutdown, bird_session=False):
+        self.bird_session = bird_session
+        self.released_at = -1.
+        self.wait_s = BIRD_SESSION_S if bird_session else PLAN_WAIT_S
         self.client, self.link, self.shutdown = client, link, shutdown
         self.gate = RemoteHandoff()
         self.lock = threading.Lock()
@@ -130,7 +138,16 @@ class Handoff:
 
     def request_time(self):
         with self.lock:
-            self.gate.tick(time.monotonic())
+            now = time.monotonic()
+            self.gate.tick(now)
+            if (self.bird_session and self.gate.requested_at is not None
+                    and now >= self.gate.requested_at + BIRD_SESSION_S):
+                self.cancel_reason = 'bird_session_expired'
+                self.gate.cancel(self.cancel_reason)
+            if (self.bird_session and self.gate.requested_at is not None
+                    and now - max(self.gate.requested_at, self.packet.get('started', -1)) >= MAX_AGE):
+                self.cancel_reason = 'bird_planner_timeout'
+                self.gate.cancel(self.cancel_reason)
             if self.avoidance_error is None and self.gate.tracking_requested and not self.shutdown():
                 return self.gate.requested_at
             return None
@@ -190,6 +207,9 @@ class Handoff:
         elif time.monotonic() >= self.pause['deadline']:
             self.cancel('pause_expired')
 
+    def acquisition(self, packet, request, now):
+        return acquisition_state(packet, request, now, self.bird_session)
+
     def receive(self):
         # SOCK_SEQPACKET preserves boundaries. Never skip a stop between
         # two valid packets, or let a backlog extend an expired lease.
@@ -204,11 +224,23 @@ class Handoff:
             packet = json.loads(data)
             if packet['started'] <= self.packet.get('started', -1):
                 raise ValueError('planner_replay')
+            if packet['started'] <= self.released_at and packet['reason']=='ready':
+                packet = dict(started=packet['started'], reason='tamago_waiting',
+                              requested_at=packet.get('requested_at'))
             self.packet = packet
             if self.client.armed or self.client.api_owned:
                 request = self.request_time()
                 if request is None or packet.get('requested_at') != request:
                     self.cancel(self.cancel_reason or 'plan_request_mismatch')
+                elif (self.bird_session and packet['reason']=='tamago_arrived'
+                      and self.active_request==request and self.pause is None
+                      and not self.client.needs_release()):
+                    # Stop and return ownership before waiting for another call.
+                    # Discard positive packets computed during the release RPC.
+                    release(self.client)
+                    self.active_request = self.active_limit = self.resumed = None
+                    self.next_send = 0.
+                    self.released_at = time.monotonic()
                 elif packet.get('local_only') and (self.pause is not None
                         or self.active_request != request or not self.client.armed
                         or not self.client.api_owned or self.client.needs_release()):
@@ -220,7 +252,7 @@ class Handoff:
             else:
                 request = self.request_time()
                 if request is not None:
-                    state = acquisition_state(packet, request, time.monotonic())
+                    state = self.acquisition(packet, request, time.monotonic())
                     if state not in ('waiting_for_plan', 'ready'):
                         self.cancel(state)
 
@@ -230,7 +262,7 @@ class Handoff:
 
     def transfer_ready(self, request):
         now = time.monotonic()
-        return (acquisition_state(self.packet, request, now) == 'ready'
+        return (self.acquisition(self.packet, request, now) == 'ready'
                 and self.packet['deadline']-now >= ACQUIRE_RESERVE_S+TRANSFER_BUDGET_S)
 
     def finish_transfer(self, request):
@@ -240,7 +272,7 @@ class Handoff:
             return False
         # Only bridge a short headroom dip, never a gap in permission.
         # Do not use the backend's generic five-second arm deadline.
-        end = min(now+TRANSFER_BUDGET_S, request+PLAN_WAIT_S,
+        end = min(now+TRANSFER_BUDGET_S, request+self.wait_s,
                   self.packet['deadline'], self.client.arm_deadline)
         for _ in range(10):
             if self.request_time()!=request or not self.client.api_owned:
@@ -248,7 +280,7 @@ class Handoff:
             now = time.monotonic()
             if now>=end or checked_twist(self.packet,now) is None:
                 return False
-            if acquisition_state(self.packet,request,now)=='ready':
+            if self.acquisition(self.packet,request,now)=='ready':
                 return True
             end = min(end,self.packet['deadline'])
             # Poll only within this single transfer. A veto read by
@@ -257,7 +289,7 @@ class Handoff:
                 self.receive()
         return (self.request_time()==request and self.client.api_owned
                 and time.monotonic()<end
-                and acquisition_state(self.packet,request,time.monotonic())=='ready')
+                and self.acquisition(self.packet,request,time.monotonic())=='ready')
 
     def step(self):
         self.receive()
@@ -292,7 +324,7 @@ class Handoff:
             self.next_send = 0.
         acquiring = not self.client.armed
         if acquiring:
-            state = acquisition_state(self.packet, request, time.monotonic())
+            state = self.acquisition(self.packet, request, time.monotonic())
             if state == 'waiting_for_plan':
                 return
             if state != 'ready':
@@ -323,7 +355,7 @@ class Handoff:
                 if self.client.armed or self.client.api_owned:
                     self.cancel('arming_cancelled')
                 return
-            state = acquisition_state(self.packet, request, time.monotonic())
+            state = self.acquisition(self.packet, request, time.monotonic())
             if state not in ('waiting_for_plan', 'ready'):
                 self.cancel(state)
                 return
@@ -369,7 +401,7 @@ class Handoff:
             self.cancel('manual_input')
             return
         if acquiring:
-            state = acquisition_state(self.packet,request,time.monotonic())
+            state = self.acquisition(self.packet,request,time.monotonic())
             if state != 'ready':
                 self.cancel('arming_plan_lost' if state=='waiting_for_plan' else state)
                 return
@@ -388,7 +420,7 @@ class Handoff:
             pressed_at = self.gate.confirmed_at
             requested_at = self.gate.requested_at
             if not self.client.armed and self.gate.tracking_requested:
-                reason = 'waiting_for_plan'
+                reason = 'bird_session_armed' if self.bird_session else 'waiting_for_plan'
         if self.avoidance_error is not None:
             reason = 'avoidance_unconfirmed'
         plan = self.packet.get('reason', 'waiting_for_plan')
@@ -455,6 +487,7 @@ def main():
     parser.add_argument('--planner-fd', type=int, required=True)
     parser.add_argument('--launcher-pid', type=int, required=True)
     parser.add_argument('--iface', required=True)
+    parser.add_argument('--bird-session', action='store_true')
     args = parser.parse_args()
     finished = threading.Event()
     for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
@@ -478,12 +511,12 @@ def main():
         client, mode = real_client(args.iface, log_sdk, preview_on_mode_failure=True)
         from unitree_sdk2py.core.channel import ChannelSubscriber
         from unitree_sdk2py.idl.unitree_go.msg.dds_ import LowState_
-        control = Handoff(client, link, shutdown)
+        control = Handoff(client, link, shutdown, args.bird_session)
         remote = ChannelSubscriber(REMOTE_TOPIC, LowState_)
         remote.Init(control.observe)
         try:
             print(json.dumps(dict(mode=mode, remote=REMOTE_TOPIC, hold_s=control.gate.hold_s,
-                                  plan_wait_s=PLAN_WAIT_S)), flush=True)
+                                  plan_wait_s=control.wait_s)), flush=True)
             control.run()
         finally:
             remote.Close()

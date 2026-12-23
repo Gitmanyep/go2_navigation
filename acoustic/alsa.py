@@ -36,7 +36,7 @@ def pcm_format(lib, pcm):
         raise MemoryError('ALSA hardware parameters')
     try:
         if lib.snd_pcm_hw_params_any(pcm, params) < 0:
-            raise RuntimeError('Cannot query PCM formats')
+            raise OSError('Cannot query PCM formats')
         for name, width in [('S24_3LE', 3), ('S16_LE', 2), ('S32_LE', 4), ('S24_LE', 4)]:
             code = lib.snd_pcm_format_value(name.encode())
             if code >= 0 and lib.snd_pcm_hw_params_test_format(pcm, params, code) == 0:
@@ -96,7 +96,7 @@ def capture(device, rate, hop):
             read_at = time.monotonic()
             check(lib.snd_pcm_delay(pcm, c.byref(delay)))
             if count != len(data) or delay.value < 0:
-                raise RuntimeError('Incomplete capture or invalid ALSA delay')
+                raise OSError('Incomplete capture or invalid ALSA delay')
             end = read_at - delay.value/rate - latency
             block = decode_pcm(data, name)
             if factor > 1:
